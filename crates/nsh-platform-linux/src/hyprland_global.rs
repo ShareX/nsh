@@ -131,9 +131,31 @@ fn lua_string(text: &str) -> String {
         .collect()
 }
 
-/// The marker closing the description of a bind this app made.
+/// The marker closing the description of a bind this process made: the app
+/// and the process, so a bind left by a process that is gone is known.
 fn marker(app_id: &str) -> String {
-    format!("[nsh:{app_id}]")
+    format!("[nsh:{app_id} pid={}]", std::process::id())
+}
+
+/// The app id and process of the marker closing `description`, if it has one.
+fn marker_of(description: &str) -> Option<(&str, Option<u32>)> {
+    let inner = description.strip_suffix(']')?.rsplit_once("[nsh:")?.1;
+    match inner.rsplit_once(" pid=") {
+        Some((app, pid)) => Some((app, pid.parse().ok())),
+        None => Some((inner, None)),
+    }
+}
+
+/// Whether the bind described by `description` was left by an earlier run of
+/// `app_id`, or by a process that no longer exists.
+fn left_behind(description: &str, app_id: &str) -> bool {
+    match marker_of(description) {
+        Some((app, pid)) => {
+            app == app_id
+                || pid.is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+        }
+        None => false,
+    }
 }
 
 /// A bind of the running Hyprland, from `j/binds`.
@@ -173,12 +195,12 @@ enum Chord {
     Taken(String),
 }
 
-fn classify(binds: &[Bind], mask: u32, key: &str, marker: &str) -> Chord {
+fn classify(binds: &[Bind], mask: u32, key: &str, app_id: &str) -> Chord {
     // Lock bits (caps, num) do not make another chord.
     let same = |b: &&Bind| (b.modmask & !(2 | 16)) == mask && b.key.eq_ignore_ascii_case(key);
     match binds.iter().find(same) {
         None => Chord::Free,
-        Some(b) if b.description.ends_with(marker) => Chord::LeftBehind,
+        Some(b) if left_behind(&b.description, app_id) => Chord::LeftBehind,
         Some(b) => Chord::Taken(b.description.clone()),
     }
 }
@@ -233,7 +255,7 @@ pub(crate) fn apply(app_id: &str, shortcuts: &[(String, Shortcut)]) -> Vec<Strin
             mods: mods.clone(),
             key: key.clone(),
         };
-        match classify(&binds, mask, &key, &marker) {
+        match classify(&binds, mask, &key, app_id) {
             Chord::Taken(owner) => {
                 log::warn!(
                     "nsh: {} is already bound in Hyprland ({owner})",
@@ -301,21 +323,32 @@ mod tests {
         let binds = parse_binds(
             r#"[
               {"modmask": 1, "key": "Print", "description": "Screenshot"},
-              {"modmask": 4, "key": "F9", "description": "Ctrl+F9 [nsh:com.example.app]"},
+              {"modmask": 4, "key": "F9", "description": "Ctrl+F9 [nsh:com.example.app pid=1]"},
+              {"modmask": 8, "key": "F9", "description": "Alt+F9 [nsh:com.example.other pid=999999999]"},
+              {"modmask": 64, "key": "F9", "description": "Super+F9 [nsh:com.example.other pid=1]"},
               {"modmask": 20, "key": "Print", "description": "num-locked"}
             ]"#,
         );
-        let marker = marker("com.example.app");
+        let app = "com.example.app";
         assert_eq!(
-            classify(&binds, SHIFT, "Print", &marker),
+            classify(&binds, SHIFT, "Print", app),
             Chord::Taken("Screenshot".into())
         );
-        assert_eq!(classify(&binds, CTRL, "F9", &marker), Chord::LeftBehind);
+        // An earlier run of this app, and another app whose process is gone, are replaced.
+        assert_eq!(classify(&binds, CTRL, "F9", app), Chord::LeftBehind);
+        assert_eq!(classify(&binds, ALT, "F9", app), Chord::LeftBehind);
+        // Another app that is still running (pid 1) keeps its chord.
+        assert!(matches!(
+            classify(&binds, SUPER, "F9", app),
+            Chord::Taken(_)
+        ));
         assert_eq!(
-            classify(&binds, CTRL, "Print", &marker),
+            classify(&binds, CTRL, "Print", app),
             Chord::Taken("num-locked".into())
         );
-        assert_eq!(classify(&binds, ALT, "Print", &marker), Chord::Free);
+        assert_eq!(classify(&binds, ALT, "Print", app), Chord::Free);
+        assert_eq!(marker_of("x [nsh:a.b pid=7]"), Some(("a.b", Some(7))));
+        assert_eq!(marker_of("x [nsh:a.b]"), Some(("a.b", None)));
     }
 
     #[test]
