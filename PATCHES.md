@@ -1,36 +1,58 @@
 # Our patches on nsh
 
 Base: upstream `v0.9.0` (`24aaed6cad66d4456cbaae5145694dd9c1aafae0`). The product
-(fiscava/ShareX-Lite) builds branch `kovaforge/sharex-lite` at the pinned commit below.
+(fiscava/ShareX-Lite) builds branch `sharex-lite` of ShareX/nsh (also pushed to KovaForge/nsh as `kovaforge/sharex-lite`) at the pinned commit below.
 Check this list against the branch: `git log --no-merges v0.9.0..kovaforge/sharex-lite`.
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `nsh-platform-linux` (Wayland) | The GTK 4 backend has no `zwlr_layer_shell_v1` support, so a fullscreen region-capture overlay can sit under panels and docks and cannot span monitors with an exclusive grab. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | none yet (planned) | not proposed yet: the fix is large enough that upstream may prefer a general overlay API |
+| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
+| 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | d1b9e6754 | PR branch `upstream-pr/shortcut-print-screen` (see report) |
+| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331 | not proposed: Hyprland-specific glue over its IPC socket |
+
+Version suffix: 3d75f1d63 (`0.9.0+kovaforge.1`).
 
 ## Details
 
-### 1. Wayland layer-shell overlay support (planned)
+### 1. Wayland layer-shell cover for full-screen `aboveDock` windows
 
-What it does now: `nsh-platform-linux` mounts every window as an ordinary GTK 4
-application window. A region-capture overlay needs a layer-shell surface
-(`zwlr_layer_shell_v1`) so it covers panels and docks across every monitor and can
-take an exclusive keyboard grab while the user drags a region.
+Before: `level` is ignored on GTK 4, so a full-screen region-capture overlay sat under
+the bar and could not take one window per monitor with a keyboard grab.
+Now: a window that opens full screen at level `aboveDock` becomes a
+`zwlr_layer_shell_v1` surface on the overlay layer, anchored to every edge of its
+`display` (the monitor it names), exclusive zone -1, exclusive keyboard unless
+`focusable: false`. HUD overlays (not full screen) are unchanged.
+Decision: `gtk4-layer-shell` must precede `libwayland-client` in the link order, so it
+cannot be `dlopen`ed once GTK is up. It is linked behind the cargo feature
+`layer-shell` and only when `pkg-config` finds it (`build.rs`); otherwise, and where the
+compositor lacks the protocol (X11, GNOME), the window stays the full-screen window it
+was. Files: new `src/layer.rs`, `build.rs`; marked edits in `window.rs`, `lib.rs`,
+`Cargo.toml`. Tests: the rule (`layer::tests`). Runtime on Hyprland is checked in the
+product (see its report); not checked on Sway/KDE.
+Watch on upgrade: `window.rs` open path (`FORK PATCH: #1`).
 
-Planned approach, smallest first:
+### 2. `Key::PrintScreen`
 
-1. A thin native bridge behind `sharex-region` that asks `gtk4-layer-shell` (already
-   available on the target desktop) for a layer surface, rather than teaching
-   `nsh-platform-linux` about layer shells.
-2. Only if that is not enough: a small `nsh-platform-linux` patch exposing an
-   overlay window kind on Wayland.
+Cause: `crates/nsh-core/src/desktop.rs` `Key` (no Print Screen variant), so
+`Key::parse("print")` failed and `chrome::accelerator` / `global_shortcut::trigger`
+could not name a trigger. Adds the variant, names `print`/`printscreen`/`prtsc`,
+GTK/portal keysym `Print`, Windows `VK_SNAPSHOT`, macOS F13 (key code 105) and
+`NSPrintScreenFunctionKey`, GPUI chrome. Tests: `desktop::tests` (parse, label),
+`global_shortcut::tests::print_screen_has_a_trigger_the_portal_binds`.
+Windows, macOS and GPUI edits are not compiled on Linux.
 
-Files that would be touched: `crates/nsh-platform-linux/src/` (window creation) and
-`crates/nsh-core/src/desktop/window.rs` (the overlay window kind). Every edit in an
-upstream file carries a `FORK PATCH: #<issue>` comment.
+### 3. Hyprland `global` binds for portal shortcuts
 
-Not checked yet: Hyprland behaviour with panels and docks, multi-monitor spanning,
-and exclusive keyboard grab.
+New `src/hyprland_global.rs`, called from `global_shortcut.rs` after the portal binds.
+Writes `hl.bind(chord, hl.dsp.global("<app id>:<id>"))` (Hyprland 0.55+, Lua) or
+`keyword bindd` over `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`,
+refuses chords other binds hold, replaces binds left by an earlier run (description
+marker `[nsh:<app id>]`), removes them when the set changes or empties.
+Tests: chord text, conflict/left-behind classification, no-op off Hyprland.
+The app still needs `<app id>.desktop` in an applications directory: xdg-desktop-portal
+1.22 refuses sessions for an app it has no entry for (`global_shortcut.rs` warns).
+
+Drop a patch when an upstream release has it. Drop the fork when none is left.
 
 ## Using this fork
 
