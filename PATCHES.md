@@ -6,7 +6,7 @@ Check this list against the branch: `git log --no-merges v0.9.0..kovaforge/share
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
+| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f, then fixes 890fab619 (broken build, superseded), 5f904ade8, 7caeaaeab | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | d1b9e6754 | PR branch `upstream-pr/shortcut-print-screen` (see report) |
 | 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331 | not proposed: Hyprland-specific glue over its IPC socket |
 
@@ -29,6 +29,12 @@ compositor lacks the protocol (X11, GNOME), the window stays the full-screen win
 was. Files: new `src/layer.rs`, `build.rs`; marked edits in `window.rs`, `lib.rs`,
 `Cargo.toml`. Tests: the rule (`layer::tests`). Runtime on Hyprland is checked in the
 product (see its report); not checked on Sway/KDE.
+Fixes after runtime testing on Hyprland: a cover must stay resizable and have no
+fixed size request, or GTK pins it to 200x200 instead of letting the compositor size it
+(`layer::cover`, `is_cover`, `apply`, `size_request`). Verified on Hyprland 0.57.2 (one
+monitor, scale 1.25): the surface is on the overlay layer at the full 3072x1728, above
+the bar. Multi-monitor placement (`gtk_layer_set_monitor`) is not verified on real
+hardware.
 Watch on upgrade: `window.rs` open path (`FORK PATCH: #1`).
 
 ### 2. `Key::PrintScreen`
