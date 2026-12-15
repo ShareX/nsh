@@ -25,6 +25,15 @@
 
 use nsh_core::desktop::{WindowAttributes, WindowLevel, WindowMode};
 
+/// The CSS class of a window made a layer surface by [`cover`].
+const COVER_CLASS: &str = "nsh-layer-cover";
+
+/// Whether `window` is a layer surface made by [`cover`]: the compositor sizes it.
+pub(crate) fn is_cover(window: &gtk4::Window) -> bool {
+    use gtk4::prelude::WidgetExt;
+    window.has_css_class(COVER_CLASS)
+}
+
 /// Whether a window opening with these attributes and `mode` should be a
 /// layer surface: full screen, above the dock.
 pub(crate) fn wants(attributes: &WindowAttributes, mode: WindowMode) -> bool {
@@ -78,7 +87,10 @@ pub(crate) fn supported() -> bool {
 pub(crate) fn cover(window: &gtk4::Window, monitor: Option<&gtk4::gdk::Monitor>, keyboard: bool) {
     #[cfg(has_gtk4_layer_shell)]
     {
-        use gtk4::{glib::translate::ToGlibPtr, prelude::GtkWindowExt};
+        use gtk4::{
+            glib::translate::ToGlibPtr,
+            prelude::{GtkWindowExt, WidgetExt},
+        };
         const LAYER_OVERLAY: i32 = 3;
         const KEYBOARD_NONE: i32 = 0;
         const KEYBOARD_EXCLUSIVE: i32 = 1;
@@ -90,6 +102,9 @@ pub(crate) fn cover(window: &gtk4::Window, monitor: Option<&gtk4::gdk::Monitor>,
         // Anchored to opposite edges the compositor sizes the surface, but only
         // when the window asks for no size of its own (GTK's 0 is its natural one).
         window.set_default_size(0, 0);
+        // A window that cannot be resized stays at its natural size.
+        window.set_resizable(true);
+        window.add_css_class(COVER_CLASS);
         // SAFETY: `w` is a live `GtkWindow` that is not yet realized, and
         // `name` is NUL-terminated and copied by the library.
         unsafe {
