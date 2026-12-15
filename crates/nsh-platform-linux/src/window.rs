@@ -15,7 +15,7 @@
 //!   window events; a resize is reported once it settles. GTK 4 tells no
 //!   window's position, so a window's bounds start at the origin.
 //! - **What GTK 4 has no API for** is left as it is, silently: positions
-//!   (`defaultPosition`, `center`, the origin of `setBounds`), levels,
+//!   (`defaultPosition`, `center`, the origin of `setBounds`), levels (FORK PATCH: #1: except a full-screen window at `aboveDock`, a Wayland layer surface, see `layer`),
 //!   the taskbar, workspaces, a largest size, an aspect ratio, focusability,
 //!   backdrops, a window's own color scheme, content protection, documents
 //!   and tab groups. Progress and attention go to the app's launcher entry
@@ -671,9 +671,20 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         .map(|p| kept_mode(p.mode, maximized_is_meaningless()))
         .or(options.default_mode)
         .unwrap_or_default();
+    // FORK PATCH: #1. Full screen above the dock covers panels as a layer surface.
+    let covers = crate::layer::wants(&options.attributes, mode) && crate::layer::supported();
+    if covers {
+        let target = options.display.and_then(monitor);
+        crate::layer::cover(
+            &window,
+            target.as_ref(),
+            crate::layer::takes_keyboard(&options.attributes),
+        );
+    }
     match mode {
         WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
+        WindowMode::FullScreen if covers => {}
         WindowMode::FullScreen => match options.display.and_then(monitor) {
             Some(monitor) => window.fullscreen_on_monitor(&monitor),
             None => window.fullscreen(),
