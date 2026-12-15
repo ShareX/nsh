@@ -202,6 +202,8 @@ fn bind() {
             return;
         }
         if empty {
+            // FORK PATCH: #3
+            crate::hyprland_global::release();
             if let Some(old) = STATE.with(|s| s.borrow_mut().session.take()) {
                 close_session(&bus, &old);
             }
@@ -226,7 +228,26 @@ fn bound(bus: &gio::DBusConnection, session: &str, generation: u64, bound: Optio
     if let Some(old) = old.filter(|old| old != session) {
         close_session(bus, &old);
     }
+    // FORK PATCH: #3. Hyprland fires a portal shortcut only for a key bound to
+    // its `global` dispatcher: bind the ones the portal accepted.
+    let bound = hyprland_bind(bound);
     answer(|id| bound.iter().any(|b| b == id));
+}
+
+/// FORK PATCH: #3. Binds the portal's `bound` ids in Hyprland, returning those
+/// that are (all of them off Hyprland).
+fn hyprland_bind(bound: Vec<String>) -> Vec<String> {
+    let (app_id, _) = crate::notifications::app();
+    let shortcuts: Vec<(String, Shortcut)> = STATE.with(|s| {
+        s.borrow()
+            .globals
+            .iter()
+            .map(|g| (portal_id(&g.shortcut), g.shortcut))
+            .filter(|(id, _)| bound.contains(id))
+            .collect()
+    });
+    let kept = crate::hyprland_global::apply(&app_id, &shortcuts);
+    bound.into_iter().filter(|id| kept.contains(id)).collect()
 }
 
 /// Hands `done` the shortcuts' connection, opening it and registering the
