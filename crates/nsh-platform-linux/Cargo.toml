@@ -75,6 +75,12 @@ sound = ["dep:libloading"]
 # first frame; elsewhere the load fails with a message naming the feature.
 webp = ["nsh-core/animation", "image/webp"]
 
+# FORK PATCH: #1. Full-screen windows at level `aboveDock` become Wayland
+# layer surfaces (over panels and docks, one per monitor) through
+# `gtk4-layer-shell` (`libgtk4-layer-shell-dev`, 1.0+). Off: they stay
+# ordinary full-screen windows. Linked only when pkg-config finds it.
+layer-shell = []
+
 [dependencies]
 log.workspace = true
 
