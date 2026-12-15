@@ -53,7 +53,7 @@ New `src/hyprland_global.rs`, called from `global_shortcut.rs` after the portal 
 Writes `hl.bind(chord, hl.dsp.global("<app id>:<id>"))` (Hyprland 0.55+, Lua) or
 `keyword bindd` over `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`,
 refuses chords other binds hold, replaces binds left by an earlier run (description
-marker `[nsh:<app id>]`), removes them when the set changes or empties.
+marker `[nsh:<app id> pid=<pid>]`; also those of any nsh app whose pid is gone), removes them when the set changes or empties.
 Tests: chord text, conflict/left-behind classification, no-op off Hyprland.
 The app still needs `<app id>.desktop` in an applications directory: xdg-desktop-portal
 1.22 refuses sessions for an app it has no entry for (`global_shortcut.rs` warns).
