@@ -87,6 +87,9 @@ pub(crate) fn cover(window: &gtk4::Window, monitor: Option<&gtk4::gdk::Monitor>,
         let w: *mut gtk4::ffi::GtkWindow = window.to_glib_none().0;
         let w = w.cast::<std::ffi::c_void>();
         let name = c"nsh-overlay";
+        // Anchored to opposite edges the compositor sizes the surface, but only
+        // when the window asks for no size of its own (GTK's 0 is its natural one).
+        window.set_default_size(0, 0);
         // SAFETY: `w` is a live `GtkWindow` that is not yet realized, and
         // `name` is NUL-terminated and copied by the library.
         unsafe {
