@@ -78,7 +78,7 @@ pub(crate) fn supported() -> bool {
 pub(crate) fn cover(window: &gtk4::Window, monitor: Option<&gtk4::gdk::Monitor>, keyboard: bool) {
     #[cfg(has_gtk4_layer_shell)]
     {
-        use gtk4::glib::translate::ToGlibPtr;
+        use gtk4::{glib::translate::ToGlibPtr, prelude::GtkWindowExt};
         const LAYER_OVERLAY: i32 = 3;
         const KEYBOARD_NONE: i32 = 0;
         const KEYBOARD_EXCLUSIVE: i32 = 1;
