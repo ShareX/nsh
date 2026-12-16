@@ -9,8 +9,9 @@ Check this list against the branch: `git log --no-merges v0.9.0..kovaforge/share
 | 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f, then fixes 890fab619 (broken build, superseded), 5f904ade8, 7caeaaeab | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | d1b9e6754 | https://github.com/longbridge/nsh/pull/6280 (branch `upstream-pr/shortcut-print-screen` on ShareX/nsh) |
 | 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331 | not proposed: Hyprland-specific glue over its IPC socket |
+| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 2bbaff309 | upstream PR pending (see Details) |
 
-Version suffix: 3d75f1d63 (`0.9.0+kovaforge.1`).
+Version suffix: 3d75f1d63 (`0.9.0+kovaforge.1`), 26d99fb45 (`0.9.0+kovaforge.2`).
 
 ## Details
 
@@ -57,6 +58,30 @@ marker `[nsh:<app id> pid=<pid>]`; also those of any nsh app whose pid is gone),
 Tests: chord text, conflict/left-behind classification, no-op off Hyprland.
 The app still needs `<app id>.desktop` in an applications directory: xdg-desktop-portal
 1.22 refuses sessions for an app it has no entry for (`global_shortcut.rs` warns).
+
+### 4. A canvas draws an in-memory `ImageSrc`
+
+Cause: `CanvasImage` (`nsh-core/src/canvas.rs`) held only a URI, and the backends
+loaded it with `ImageSource { data: None }`. `ImageSrc::rgba` (`element/asset.rs`)
+names its buffer by a key such as `data:image/png;nsh-key=<hex>` and attaches the
+bytes, which only an `Image` element handed to the loader.
+Now: `CanvasImage.data: Option<ImageData>`, new `Painter::draw_image_src` and
+`draw_image_part_src` (new file `element/painter_image.rs`), and the Linux
+(`load_bitmap_data`), macOS (`image::load_data`) and Windows (`load_bitmap_data`)
+canvases pass the bytes to the loader. `check_canvas_images` needs no change: a
+key is own media and only `uri` is rewritten. The per-view image map is keyed by
+the URI and kept while a drawing names it, so recording the same `ImageSrc` in every
+frame loads and uploads once. A plain `ImageSrc` draws as its URI does.
+Every `CanvasImage { uri, .. }` literal gained `data: None` (grep `CanvasImage {`).
+Tests: `painter_image::tests`, `core::tests::a_canvas_keeps_the_pixels_of_an_in_memory_image_under_a_grant`,
+Linux `canvas::tests::a_canvas_draws_an_in_memory_image_from_its_pixels`.
+Not done: offscreen renders (`renderCanvas`) of a drawing with an in-memory image, and
+the iOS, Android, web and GPUI backends, which still fetch the key (the load fails
+with a warning, nothing is drawn): they never receive such a drawing from the product.
+Related gap, not proposed: `ImageSrc::rgba` has no partial update (`asset.rs`).
+`draw_image_part_src` over a cached buffer covers dirty sub-rects, so a patch for it
+would be new API for no need.
+Watch on upgrade: `CanvasImage` literals and the canvas `set` of each backend (`FORK PATCH: #4`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
