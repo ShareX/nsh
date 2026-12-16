@@ -9,7 +9,7 @@ Check this list against the branch: `git log --no-merges v0.9.0..kovaforge/share
 | 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f, then fixes 890fab619 (broken build, superseded), 5f904ade8, 7caeaaeab | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | d1b9e6754 | https://github.com/longbridge/nsh/pull/6280 (branch `upstream-pr/shortcut-print-screen` on ShareX/nsh) |
 | 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331 | not proposed: Hyprland-specific glue over its IPC socket |
-| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 2bbaff309, style 60d7a2c4e | upstream PR pending (see Details) |
+| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 2bbaff309, style 60d7a2c4e | not proposed yet (see Details: why no PR was opened) |
 
 Version suffix: 3d75f1d63 (`0.9.0+kovaforge.1`), 26d99fb45 (`0.9.0+kovaforge.2`).
 
@@ -78,6 +78,12 @@ Linux `canvas::tests::a_canvas_draws_an_in_memory_image_from_its_pixels`.
 Not done: offscreen renders (`renderCanvas`) of a drawing with an in-memory image, and
 the iOS, Android, web and GPUI backends, which still fetch the key (the load fails
 with a warning, nothing is drawn): they never receive such a drawing from the product.
+Upstream: no PR opened. CONTRIBUTING.md rejects an API that does nothing on some platforms, and
+this draws only on Linux, macOS and Windows: iOS, Android, web and GPUI still fetch the key, and
+there is no Android NDK or iOS simulator here to wire and test them (a cross `cargo check` of
+nsh-platform-android fails at the C toolchain). Adding `data` to the exhaustive public
+`CanvasImage` is also a breaking change that needs `## Breaking Changes`. Revisit when those
+backends can be built and driven.
 Related gap, not proposed: `ImageSrc::rgba` has no partial update (`asset.rs`).
 `draw_image_part_src` over a cached buffer covers dirty sub-rects, so a patch for it
 would be new API for no need.
