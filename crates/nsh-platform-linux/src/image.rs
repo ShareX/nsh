@@ -557,6 +557,19 @@ pub(crate) fn load_bitmap(
     scale: f64,
     done: impl FnOnce(Result<(gdk::Texture, f64), String>) + 'static,
 ) {
+    load_bitmap_data(surface, uri, None, scale, done);
+}
+
+/// [`load_bitmap`] for an image whose bytes the app holds in memory
+/// (`data`: a canvas's `ImageSrc::rgba`, whose `uri` is only its key).
+// FORK PATCH: #4
+pub(crate) fn load_bitmap_data(
+    surface: &Rc<Surface>,
+    uri: &str,
+    data: Option<nsh_core::ImageData>,
+    scale: f64,
+    done: impl FnOnce(Result<(gdk::Texture, f64), String>) + 'static,
+) {
     let done = move |result: Result<(Picture, Lease), String>| {
         done(result.map(|(p, _)| {
             // What it was decoded at over its own size.
@@ -576,7 +589,7 @@ pub(crate) fn load_bitmap(
         uri: uri.into(),
         size: None,
         scales: nsh_core::ImageScales::NONE,
-        data: None,
+        data,
     };
     let want = Want::natural(scale.max(1.0) as f32);
     // A canvas keeps the texture itself: the load runs to its end.

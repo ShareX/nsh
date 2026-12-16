@@ -289,7 +289,10 @@ impl OpArg<Recording> for CanvasImage {
         _: &mut Recording,
     ) -> Result<Option<Self>, OpsError> {
         let uri = r.arg()?.as_string().unwrap_or_default();
-        Ok((!uri.is_empty()).then(|| CanvasImage { uri: uri.into() }))
+        Ok((!uri.is_empty()).then(|| CanvasImage {
+            uri: uri.into(),
+            data: None,
+        }))
     }
 
     fn ts(_: &mut TsTypes) -> String {

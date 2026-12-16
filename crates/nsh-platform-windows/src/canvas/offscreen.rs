@@ -725,7 +725,10 @@ mod tests {
         };
         let uri: Arc<str> = Arc::from("asset:/mark.svg");
         let draw = |source, dest: [f32; 4]| CanvasOp::DrawImage {
-            image: nsh_core::canvas::CanvasImage { uri: uri.clone() },
+            image: nsh_core::canvas::CanvasImage {
+                uri: uri.clone(),
+                data: None,
+            },
             source,
             dest: dest.map(Num::Const),
         };
@@ -893,7 +896,7 @@ mod tests {
             .into();
             let drawing = Arc::new(Drawing {
                 ops: vec![CanvasOp::DrawImage {
-                    image: CanvasImage { uri: uri.clone() },
+                    image: CanvasImage { uri: uri.clone(), data: None },
                     source: None,
                     dest: [
                         Num::Const(0.0),
