@@ -249,7 +249,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         for image in drawing.images() {
             if !c.images.contains_key(&image.uri) {
                 c.images.insert(image.uri.clone(), None);
-                load.push(image.uri.clone());
+                // FORK PATCH: #4 (the bytes an in-memory image travels with)
+                load.push((image.uri.clone(), image.data.clone()));
             }
         }
         c.cache.get_mut().text.trim();
@@ -263,10 +264,10 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     let id = view.id();
     // An SVG is rasterized for the screen it shows on.
     let scale = surface.scale();
-    for uri in load {
+    for (uri, data) in load {
         let weak = Rc::downgrade(surface);
         let key = uri.clone();
-        crate::image::load_bitmap(surface, &uri, scale, move |result| {
+        crate::image::load_bitmap_data(surface, &uri, data, scale, move |result| {
             let frame = match result {
                 Ok(frame) => frame,
                 Err(e) => {

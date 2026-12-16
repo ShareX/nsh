@@ -86,8 +86,7 @@ pub fn decode<L: HostList<Item: HostInput>>(
         // canvas takes its element's `color`), filled in as the view's
         // style resolves and again when it changes.
         if (code == CV_FILL_STYLE || code == CV_STROKE_STYLE)
-            && r
-                .peek()
+            && r.peek()
                 .and_then(|v| v.as_string())
                 .is_some_and(|s| crate::css::is_current_color(&s))
         {
@@ -265,7 +264,10 @@ impl OpArg<Drawing> for CanvasImage {
         _: &mut Drawing,
     ) -> Result<Option<Self>, OpsError> {
         let uri = r.arg()?.as_string().unwrap_or_default();
-        Ok((!uri.is_empty()).then(|| CanvasImage { uri: uri.into() }))
+        Ok((!uri.is_empty()).then(|| CanvasImage {
+            uri: uri.into(),
+            data: None,
+        }))
     }
 
     fn ts(_: &mut TsTypes) -> String {

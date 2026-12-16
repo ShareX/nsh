@@ -16991,7 +16991,10 @@ fn drawn_on_canvas(c: &mut Core<FakeEngine>, uris: &[&str], frame: f32) -> Vec<S
             ops: uris
                 .iter()
                 .map(|uri| crate::canvas::CanvasOp::DrawImage {
-                    image: crate::canvas::CanvasImage { uri: (*uri).into() },
+                    image: crate::canvas::CanvasImage {
+                        uri: (*uri).into(),
+                        data: None,
+                    },
                     source: None,
                     dest: [crate::canvas::Num::Const(frame); 4],
                 })
@@ -17014,6 +17017,61 @@ fn drawn_on_canvas(c: &mut Core<FakeEngine>, uris: &[&str], frame: f32) -> Vec<S
             _ => None,
         })
         .collect()
+}
+
+// FORK PATCH: #4
+/// An image the app holds in memory (`ImageSrc::rgba`) passes a canvas's
+/// check under a grant that allows no network, with its bytes.
+#[test]
+fn a_canvas_keeps_the_pixels_of_an_in_memory_image_under_a_grant() {
+    let mut c = core();
+    c.set_access(Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&serde_json::json!({})).unwrap(),
+        granted: None,
+    }));
+    let src = crate::element::ImageSrc::rgba(1, 1, vec![1u8, 2, 3, 255]);
+    let image = crate::canvas::CanvasImage {
+        uri: src.uri.to_arc(),
+        data: src.data.clone(),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Canvas,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Draw {
+                id: 2,
+                drawing: Box::new(crate::canvas::Drawing {
+                    ops: vec![crate::canvas::CanvasOp::DrawImage {
+                        image,
+                        source: None,
+                        dest: [crate::canvas::Num::Const(1.0); 4],
+                    }],
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let kept: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Canvas { drawing, .. } => Some(drawing),
+            _ => None,
+        })
+        .flat_map(|d| d.images())
+        .collect();
+    assert_eq!(kept.len(), 1, "the image is not refused");
+    assert_eq!(kept[0].uri, src.uri.to_arc());
+    assert_eq!(kept[0].data.as_ref(), src.data.as_ref());
 }
 
 /// A canvas checks its images on every draw. What it remembers of a
@@ -17358,7 +17416,10 @@ fn canvas_images_and_image_info_load_the_url_the_check_granted() {
     }));
     c.set_base_url(Some("https://app.example/index.html".into()));
     let draw = |uri: &str| crate::canvas::CanvasOp::DrawImage {
-        image: crate::canvas::CanvasImage { uri: uri.into() },
+        image: crate::canvas::CanvasImage {
+            uri: uri.into(),
+            data: None,
+        },
         source: None,
         dest: [crate::canvas::Num::Const(0.0); 4],
     };
@@ -24131,7 +24192,10 @@ mod components {
             granted: None,
         }));
         let image = |uri: &str| crate::canvas::CanvasOp::DrawImage {
-            image: crate::canvas::CanvasImage { uri: uri.into() },
+            image: crate::canvas::CanvasImage {
+                uri: uri.into(),
+                data: None,
+            },
             source: None,
             dest: [crate::canvas::Num::Const(0.0); 4],
         };
@@ -76496,9 +76560,11 @@ fn bench_virtual_list_key_at_vs_keys_1m() {
 /// view's text color, filled in when the drawing is painted (#5078).
 #[test]
 fn canvas_current_color_paints_with_the_text_color() {
-    use crate::canvas::{CanvasOp, Num, Paint, ViewPaint};
-    use crate::js::canvas::{CV_FILL_RECT, CV_FILL_STYLE, CV_STROKE_STYLE};
-    use crate::style::Color;
+    use crate::{
+        canvas::{CanvasOp, Num, Paint, ViewPaint},
+        js::canvas::{CV_FILL_RECT, CV_FILL_STYLE, CV_STROKE_STYLE},
+        style::Color,
+    };
 
     let list = L(vec![
         serde_json::json!(CV_FILL_STYLE),
