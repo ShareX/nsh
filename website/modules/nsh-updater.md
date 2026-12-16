@@ -94,7 +94,7 @@ native shell) is behind.
 | Field | Meaning |
 | --- | --- |
 | `version` | The new version, semver |
-| `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or its base language, `zh` for `zh-TW`) when it has them, downloading only that file |
+| `notes` | What changed, as the manifest's `--notes` file says it; with `locale`, its notes in that language (or the nearest shorter tag, `zh-Hant` then `zh` for `zh-Hant-TW`) when it has them, downloading only that file |
 | `url` | Where the user can get it by hand: the archive, or the store page on iOS and Android. Pass it to [`openUrl`](./nsh.md#openurl) when `canInstall` is false |
 | `canInstall` | Whether `downloadUpdate`, `installAndRestart` and `installOnQuit` work in this run: a packaged desktop app installed where the user can write. False on iOS and Android, and under a directory only the system writes (a system package) |
 | `shell` | Whether only the installed app is behind: this run's [package](#checkforpackage) is already this version or later, so the update brings a newer runtime and native shell, not newer code. Apps that update by package can offer it as a quieter, optional step |
@@ -112,9 +112,13 @@ use what the last check found, whichever source it read.
 pass the runtime URL at each check.
 
 `locale` is the language the app shows, a BCP 47 tag such as `zh-TW`, which may differ from the system's. When the
-manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in its base language (`zh`), `notes` is
-those: only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that
-file cannot be had, `notes` is the manifest's default notes. `checkForPackage` takes `locale` too.
+manifest has notes in it (`nsh update-manifest --notes zh-TW=<file>`), or in a shorter tag of it, tried one subtag
+at a time as the app's translations are (`zh-Hant` then `zh` for `zh-Hant-TW`; `_` reads as `-`), `notes` is those:
+only that file is downloaded and checked against the SHA-256 in the signed manifest. Otherwise, and when that file
+cannot be had, `notes` is the manifest's default notes. A tag only falls back to a shorter one, never to another
+region or script: `zh-TW` does not find `zh-Hant`, nor `zh-Hant-TW` `zh-TW`. To reach Traditional Chinese readers,
+ship notes under the tags apps report, `zh-Hant` and `zh-TW` say, or the reader falls back to `zh`.
+`checkForPackage` takes `locale` too.
 
 ### Channels
 
@@ -235,8 +239,9 @@ interface PackageUpdate {
 ```
 
 Fetches the manifest as `checkForUpdate` does and resolves the package it offers when its build is newer than the
-running one (the running package's, else the build the app shipped with) and this runtime runs it. It resolves `null`
-when there is none, the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
+running one (the running package's, else the build the app shipped with) and the app can run it: its runtime, the
+Rust nshm it links and its runtime parts meet what the manifest's entry says the package needs. It resolves `null`
+when there is none (an entry the app cannot run logs why), the app trusts no package roots, or it runs where apps do not update (the web, `nsh run`). It
 rejects as `checkForUpdate` does.
 
 `url` checks that manifest instead, for an app built with `updater.source` or `updater.packages.source` set to `"runtime"`
@@ -322,6 +327,68 @@ if (found) {
   await restartToPackage().catch(() => {});
 }
 ```
+
+## Extensions
+
+An app whose `nsh.json` declares `"extensions"` (the API it offers its add-ons and the roots that sign them) runs
+extension packages on top of its own code; `nsh/extensions` lists and activates them. These functions keep them up to
+date, with the rules of OTA packages: each extension has its own downloaded, on-trial and installed builds, and a new
+build runs from the app's next start (extensions do not unload).
+
+### checkForExtension
+
+```ts
+function checkForExtension(id: string, options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<ExtensionUpdate | null>;
+
+interface ExtensionUpdate {
+  id: string;
+  version: string;
+  build: number;
+  notes?: string | null;
+  size?: number | null;
+}
+```
+
+Fetches the extension's manifest (`url`, for an app whose `nsh.json` sets `"extensions": { "source": "runtime" }`) and
+resolves the package it offers when its build is newer than the installed one (any build when it is not installed)
+and the app can run it (as for `checkForPackage`). The manifest is signed with the app's `publicKey` and must name the extension's `id`. It
+resolves `null` when there is none, the app runs no extensions, or it runs where apps do not update (the web,
+`nsh run`), and rejects for an `id` that is no single path segment, without `url`, and as `checkForPackage` does.
+
+### downloadExtension
+
+```ts
+function downloadExtension(
+  available: ExtensionUpdate,
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+): Promise<void>;
+```
+
+Downloads the build `checkForExtension` found, resuming and retrying as `downloadPackage` does, and verifies it as the
+app's next start will: signed by a release key one of `extensions.roots` certifies, an extension of this app for an
+API it offers, newer than the installed build, for this runtime. It rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`
+when no check found that build, and with `extension refused: …` when the download fails or the package is refused.
+
+### installedExtensions
+
+```ts
+function installedExtensions(): InstalledExtension[];
+
+interface InstalledExtension {
+  id: string;
+  version: string;
+  build: number;
+  api: string;
+  state: "running" | "trial" | "incompatible" | "failed";
+}
+```
+
+The extensions installed for the app, by id, as this run found them: loaded (`"running"`, `"trial"` on its first run,
+`"failed"` once activating it threw) or not (`"incompatible"`: built for another API of the app). Empty where apps do
+not update.
 
 ## Calls in progress
 

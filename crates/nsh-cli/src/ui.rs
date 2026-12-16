@@ -433,7 +433,7 @@ impl Out {
         }
         // "⠋ label…" then the dim rest, cut to the terminal's width (a line
         // that wraps could not be cleared).
-        let label: String = format!("{}…", spinner.label)
+        let label: String = format!("{}…", sentence(&spinner.label))
             .chars()
             .take(columns.saturating_sub(2))
             .collect();
@@ -536,7 +536,22 @@ fn wrap(tag: &str, message: &str, room: Option<usize>) -> String {
 
 /// `✓ message`: a step finished.
 pub(crate) fn done(message: impl Display) {
-    print(&format!("{} {message}", green("✓")));
+    print(&format!(
+        "{} {}",
+        green("✓"),
+        sentence(&message.to_string())
+    ));
+}
+
+/// `message` with its first letter capitalized, as a line starts
+/// ("downloading nsh" → "Downloading nsh"); a line starting with a path,
+/// a code span or a number stays as it is.
+fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => message.to_owned(),
+    }
 }
 
 /// `→ message`: where to find something.
@@ -556,7 +571,33 @@ pub(crate) fn event(message: impl Display) {
 
 /// `warn message`.
 pub(crate) fn warn(message: impl Display) {
+    if let Some(captured) = &mut *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) {
+        captured.push(message.to_string());
+        return;
+    }
     print(&tagged(&yellow("warn"), &message.to_string()));
+}
+
+/// The warnings [`warn`] keeps instead of printing them, after
+/// [`capture_warnings`]: a command that reports in JSON
+/// (`nsh check --format json`) reports them there.
+static CAPTURED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Keeps the warnings from now on for [`take_warnings`].
+pub(crate) fn capture_warnings() {
+    CAPTURED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Vec::new);
+}
+
+/// The warnings kept since [`capture_warnings`]; they print again after.
+pub(crate) fn take_warnings() -> Vec<String> {
+    CAPTURED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
 }
 
 /// `error message`.
@@ -1032,5 +1073,19 @@ mod tests {
         assert_eq!(duration(Duration::from_millis(21)), "21ms");
         assert_eq!(duration(Duration::from_millis(12_640)), "12.6s");
         assert_eq!(duration(Duration::from_secs(63)), "1m 3s");
+    }
+}
+
+#[cfg(test)]
+mod sentence_tests {
+    #[test]
+    fn capitalizes_the_first_letter_only() {
+        assert_eq!(
+            super::sentence("downloading nsh 0.9.0"),
+            "Downloading nsh 0.9.0"
+        );
+        assert_eq!(super::sentence("Built app"), "Built app");
+        assert_eq!(super::sentence("`nsh` added"), "`nsh` added");
+        assert_eq!(super::sentence(""), "");
     }
 }

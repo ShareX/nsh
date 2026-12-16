@@ -615,7 +615,10 @@ impl<M: TextEngine> Core<M> {
     /// The platform reports what the user gave the surface input with
     /// last ([`InputModality`]), before the focus moves it causes: a key
     /// typed while the focus does not show makes it show, as browsers
-    /// do. A pointer leaves a focus that shows as it is: only a move of
+    /// do. A shortcut (a key held with Command, Control or Alt,
+    /// [`crate::keymap::Modifiers::holds_shortcut`]) is no input here:
+    /// platforms do not report it, so the focus a shortcut moves shows by
+    /// the input before it. A pointer leaves a focus that shows as it is: only a move of
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
@@ -643,16 +646,20 @@ impl<M: TextEngine> Core<M> {
                 .input
                 .as_ref()
                 .is_some_and(|input| input.config.editable);
-        edits || self.keyboard_moves_focus()
+        edits
+            || self.components.environment.keyboard_cues == Some(true)
+            || self.keyboard_moves_focus()
     }
 
     /// Whether the focus moving now is the keyboard's, by the surface's
     /// last input: unless that was a pointer, so the keyboard's moves
-    /// count (Tab, a group's arrows, a shortcut) and so does a move the
+    /// count (Tab, a group's arrows) and so does a move the
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// focus, except where the system hides keyboard cues until a key
+    /// (`Environment::keyboard_cues` `Some(false)`, Windows'
+    /// `UISF_HIDEFOCUS` start). `focus-visible:` ([`Self::focus_shows`]) follows it; the
     /// hints the focus shows (`Core::focus_hints`) ask for a key first
     /// and a platform whose tooltips follow the focus
     /// ([`Self::focus_shows_hints`]).
@@ -677,7 +684,24 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn keyboard_moves_focus(&self) -> bool {
-        self.modality != Some(InputModality::Pointer)
+        match self.modality {
+            Some(modality) => modality == InputModality::Keyboard,
+            None => self.components.environment.keyboard_cues != Some(false),
+        }
+    }
+
+    /// The system's keyboard cues setting changed
+    /// (`Environment::keyboard_cues`): the focus shows (or hides) by it
+    /// now, without waiting for it to move.
+    pub(super) fn keyboard_cues_changed(&mut self) {
+        let Some((key, _)) = self.focus else {
+            return;
+        };
+        let shows = self.focus_shows(key);
+        if shows != self.focus_visible {
+            self.focus_visible = shows;
+            self.focus_visible_moved = true;
+        }
     }
 
     /// Puts `FOCUS_VISIBLE` on the focus while it shows and takes it off
@@ -919,8 +943,8 @@ impl<M: TextEngine> Core<M> {
         if !classes.groups().is_empty() {
             let now = self.styled_states(key);
             let node = &mut self.nodes[key as usize];
-            let changed = now ^ node.rare().group_seen;
-            node.set_rare(now, |r| &mut r.group_seen);
+            let changed = now ^ node.group_seen;
+            node.group_seen = now;
             if changed != 0 {
                 self.restyle_group_readers(
                     key,
@@ -973,10 +997,19 @@ impl<M: TextEngine> Core<M> {
     /// The group whose press `key` shows as a part of a control
     /// (`Prop::ProjectedActive`).
     pub(super) fn set_projected_active(&mut self, key: Key, group: Option<&'static str>) {
-        let node = &mut self.nodes[key as usize];
-        if node.parts.as_ref().and_then(|p| p.active_group) == group {
+        if self.nodes[key as usize]
+            .parts
+            .as_ref()
+            .and_then(|p| p.active_group)
+            == group
+        {
             return;
         }
+        // The press it is styled with from now on: the group may be pressed
+        // already, and only a change from this is restyled later
+        // (`group_press_changed`).
+        let pressed = group.is_some_and(|g| self.group_states(key, g) & state::PRESSED != 0);
+        let node = &mut self.nodes[key as usize];
         let was = group_reader(node);
         let base = node.classes.clone();
         let parts = node.parts.get_or_insert_with(|| {
@@ -986,7 +1019,7 @@ impl<M: TextEngine> Core<M> {
             })
         });
         parts.active_group = group;
-        parts.group_pressed = false;
+        parts.group_pressed = pressed;
         self.group_reader_changed(key, was);
         self.states_changed(key);
     }
@@ -1465,7 +1498,7 @@ impl<M: TextEngine> Core<M> {
         }
         if !new_groups.is_empty() {
             let seen = self.styled_states(key);
-            self.nodes[key as usize].set_rare(seen, |r| &mut r.group_seen);
+            self.nodes[key as usize].group_seen = seen;
         }
         // It became or stopped being a container: what `@md:` reads moved.
         if containers_changed {
@@ -1480,21 +1513,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// How long the transitions of view `id` run, its delay included, with
-    /// its styles now (a component waiting for its exit,
-    /// [`crate::element::ElementRef::transition_time`]); zero for a view
-    /// with none, or gone.
+    /// How long the transitions and finite keyframe animation of view `id` run,
+    /// delays included, with its styles now (a component waiting for its exit,
+    /// [`crate::element::ElementRef::transition_time`]); zero for a view with
+    /// neither, or gone.
     pub(super) fn transition_time(&self, id: NodeId) -> std::time::Duration {
         let Ok(key) = self.key(id) else {
             return std::time::Duration::ZERO;
         };
-        self.nodes[key as usize]
-            .view_style
-            .transition
-            .filter(|t| t.properties.0 != 0)
-            .map_or(std::time::Duration::ZERO, |t| {
-                std::time::Duration::from_secs_f32((t.run_ms() + t.delay.max(0.0)) / 1000.0)
-            })
+        crate::transition::settle_time(&self.nodes[key as usize].view_style)
     }
 
     /// Replaces the theme: every class is resolved again.
@@ -1727,7 +1754,7 @@ impl<M: TextEngine> Core<M> {
                 // Every reader inside it is restyled below: they read its
                 // states as they are now.
                 let seen = self.styled_states(k);
-                self.nodes[k as usize].set_rare(seen, |r| &mut r.group_seen);
+                self.nodes[k as usize].group_seen = seen;
             }
             self.group_work(1, usize::from(reads));
             if reads {
@@ -1778,21 +1805,31 @@ impl<M: TextEngine> Core<M> {
     /// group readers in it count in the nodes around it, or no longer.
     pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) {
         let node = &self.nodes[key as usize];
-        let n = i64::from(node.group_inside) + i64::from(group_reader(node));
+        // Counts wrap like the other subtree counts (`subtree_overlays`):
+        // a node holds fewer than `i32::MAX` of anything.
+        let n = node
+            .group_inside
+            .wrapping_add(u32::from(group_reader(node))) as i32;
         if n != 0 {
-            self.count_group_readers(key, if linked { n } else { -n });
+            self.count_group_readers(key, if linked { n } else { n.wrapping_neg() });
         }
     }
 
     /// Adds `delta` to the group readers counted inside each node around
-    /// `key` (`Node::group_inside`).
-    fn count_group_readers(&mut self, key: Key, delta: i64) {
+    /// `key` (`Node::group_inside`). A count taken out of range is a
+    /// bookkeeping fault the debug assertion reports. It wraps, like the
+    /// other subtree counts (`subtree_overlays`): a wrapped count is exact
+    /// once out-of-order updates settle, where one clamped at zero would
+    /// stay high for good and walk that subtree for nothing.
+    fn count_group_readers(&mut self, key: Key, delta: i32) {
         let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             let node = &mut self.nodes[k as usize];
-            let count = i64::from(node.group_inside) + delta;
-            debug_assert!(count >= 0, "group readers counted below zero");
-            node.group_inside = u32::try_from(count.max(0)).unwrap_or(u32::MAX);
+            debug_assert!(
+                node.group_inside.checked_add_signed(delta).is_some(),
+                "group readers counted out of range"
+            );
+            node.group_inside = node.group_inside.wrapping_add_signed(delta);
             k = node.parent;
         }
     }
@@ -1833,7 +1870,7 @@ impl<M: TextEngine> Core<M> {
             .classes
             .as_ref()
             .is_some_and(|c| c.deps() & deps::GROUP != 0);
-        if !reads && node.group_inside == 0 {
+        if !group_reader(node) && node.group_inside == 0 {
             return;
         }
         let mut k = parent;
@@ -1858,8 +1895,14 @@ impl<M: TextEngine> Core<M> {
             .is_some_and(|c| !c.groups().is_empty())
         {
             let seen = self.styled_states(key);
-            self.nodes[key as usize].set_rare(seen, |r| &mut r.group_seen);
+            self.nodes[key as usize].group_seen = seen;
         }
+        // A part showing a group's press may have met or left a pressed
+        // one: its `active:` classes follow, and its `group_pressed` too,
+        // as later changes are restyled only from it. The walk below
+        // covers the parts inside it; this is the moved node itself, and
+        // its readers are left to that walk (`group_seen` is current).
+        self.group_press_changed(key);
         self.restyle_group_readers(
             key,
             &GroupChange {
@@ -1892,7 +1935,7 @@ impl<M: TextEngine> Core<M> {
             .class_props
             .as_ref()
             .is_some_and(|p| p.space.is_some());
-        let moved_spaced = moved != NO_KEY && self.nodes[moved as usize].spaced;
+        let moved_spaced = moved != NO_KEY && self.nodes[moved as usize].spaced();
         if !spacing && !moved_spaced {
             return;
         }
@@ -1907,7 +1950,7 @@ impl<M: TextEngine> Core<M> {
             }
             if let Some(prev) = prev_last
                 && prev != moved
-                && !self.nodes[prev as usize].spaced
+                && !self.nodes[prev as usize].spaced()
                 && self.spacing_moved.last().map(|&(k, _, _)| k) != Some(prev)
             {
                 let id = self.nodes[prev as usize].id;
@@ -1963,7 +2006,7 @@ impl<M: TextEngine> Core<M> {
             let Some(node) = self.nodes.get(k as usize).filter(|n| n.id == id) else {
                 continue;
             };
-            let (now, was) = (self.space_of(k).is_some(), node.spaced);
+            let (now, was) = (self.space_of(k).is_some(), node.spaced());
             if now != was || (was_spaced && now) {
                 self.restyle(k);
             }
@@ -2000,6 +2043,19 @@ impl<M: TextEngine> Core<M> {
                 .classes
                 .as_ref()
                 .is_some_and(|c| c.deps() & deps::POSITION != 0)
+    }
+
+    /// `old`, a child of `parent`, gave its slot to `new` in place
+    /// ([`Core::replace_placeholder_node_in_place`]): no child came or went,
+    /// so the positions settled for `parent` hold, with `new` as its last
+    /// element where `old` was. Otherwise `positions_changed` would read
+    /// `old`'s key after the next append, freed by then or another node's.
+    pub(super) fn child_replaced_in_place(&mut self, parent: Key, old: Key, new: Key) {
+        if let Some(state) = self.positional_parents.get_mut(&parent)
+            && state.last_element == old
+        {
+            state.last_element = new;
+        }
     }
 
     /// Restyles the children of `parent` that depend on their position.
@@ -2451,7 +2507,7 @@ impl<M: TextEngine> Core<M> {
             .class_props
             .as_ref()
             .is_some_and(|p| p.space.is_some());
-        if !spacing && (moved == NO_KEY || !self.nodes[moved as usize].spaced) {
+        if !spacing && (moved == NO_KEY || !self.nodes[moved as usize].spaced()) {
             return;
         }
         let mut keys = [moved, NO_KEY, NO_KEY];
@@ -2466,7 +2522,7 @@ impl<M: TextEngine> Core<M> {
             if k == NO_KEY || keys[..i].contains(&k) {
                 continue;
             }
-            let (now, was) = (self.space_of(k).is_some(), self.nodes[k as usize].spaced);
+            let (now, was) = (self.space_of(k).is_some(), self.nodes[k as usize].spaced());
             // The one that moved may have left another `space-*` parent,
             // whose margin it still has.
             if now != was || i == 0 && now {
@@ -2482,7 +2538,7 @@ impl<M: TextEngine> Core<M> {
 
     fn finish_restyle_metadata(&mut self, key: Key, pos: u8, positional: bool) {
         let node = &mut self.nodes[key as usize];
-        node.spaced = false;
+        node.positional.set(Positional::SPACED, false);
         node.color_used = node.inherits.color;
         let cleared_ch = node.reads_ch;
         node.reads_ch = false;
@@ -2553,8 +2609,10 @@ impl<M: TextEngine> Core<M> {
             inherited_color,
         );
         let resolved = if let Some(cached) = self.resolved_styles.get(&cache_key) {
+            self.work.style_cache_hits += 1;
             cached.clone()
         } else {
+            self.work.style_cache_misses += 1;
             let group = |_: &str| 0;
             let cx = Context {
                 env: self.class_env,
@@ -2651,6 +2709,10 @@ impl<M: TextEngine> Core<M> {
         if self.try_resolve_cached(key, position) {
             return;
         }
+        // A node without classes has no class style to resolve.
+        if self.nodes[key as usize].classes.is_some() {
+            self.work.style_cache_misses += 1;
+        }
         let mut base = Style::default();
         // The synthetic root stays sized to the host's viewport when restyled.
         if key == self.root {
@@ -2663,7 +2725,7 @@ impl<M: TextEngine> Core<M> {
         }
         let spaced = space.is_some();
         let node = &mut self.nodes[key as usize];
-        node.spaced = spaced;
+        node.positional.set(Positional::SPACED, spaced);
         // The color it is styled with (`currentColor`, `sync_colors`).
         node.color_used = node.inherits.color;
         // CSS's `ch` (`max-w-prose`): the `0` of the font it inherits, or of
@@ -2750,7 +2812,12 @@ impl<M: TextEngine> Core<M> {
             {
                 self.ch_styled.push((k, node.id));
             }
-            stack.extend_from_slice(&node.children);
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
         }
     }
 
@@ -2812,6 +2879,7 @@ impl<M: TextEngine> Core<M> {
         let mut text = crate::text::AttributedText::default();
         text.push("0", font);
         let prepared = self.text_engine.prepare(&text);
+        self.measure_cache.prepares += 1;
         let w = self.text_engine.measure(&prepared, None).width.0;
         // Fonts are few; a bound keeps scaled sizes from growing it.
         if self.zero_advances.len() >= 64 {
@@ -3169,6 +3237,9 @@ impl<M: TextEngine> Core<M> {
             self.mark(key, dirty::INPUT);
         }
         if space {
+            // Its children as they are: not those a deferred detach still
+            // lists (released ones among them).
+            self.flush_detached_node(key);
             if self.nodes[key as usize].positional.has(Positional::QUEUED) {
                 self.nodes[key as usize]
                     .positional

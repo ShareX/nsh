@@ -256,10 +256,10 @@ fn open_notes() {
 
 ## Signing in on the web
 
-Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/longbridge/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
+Sign-in sessions (an OAuth 2 authorization page that redirects back to the app) moved out of NSH core into the [nsh-oauth2](https://github.com/native-shell/nsh-oauth2) nshm. It works from Rust and TSX: iOS shows `ASWebAuthenticationSession`, Android a Custom Tab, the desktops the system browser.
 
 ```sh
-nsh add github:longbridge/nsh-oauth2
+nsh add github:native-shell/nsh-oauth2
 ```
 
 `nsh_core::element::open_auth_session` and `close_auth_session` were removed from core. Use `nsh_oauth2::open_auth_session` and `nsh_oauth2::close_auth_session`, which take the same `AuthSessionRequest` and answer with the same outcome and error types.
@@ -414,7 +414,8 @@ task, which runs to its end. A component's ref method also reaches the platform 
 (TSX calls it and moves on); one returning `Result<(), E>` gives `Promise<void>`, which rejects with the `Err`'s
 message (the call runs with the UI's changes, after the TSX call returned, so the Promise carries its error; one
 nobody awaits or catches is logged as an [unhandled rejection](./dev-server-and-debugging.md#logs)); one
-returning a value gives `Promise<T>`. Arguments and results are typed from the signature: numbers, strings, `Option`, `Vec`, your
+returning a value gives `Promise<T>`. Arguments and results are typed from the signature: numbers, strings, `Option`, `Vec`,
+string-keyed maps (`BTreeMap<String, V>` or `HashMap<String, V>`, a `Record<string, V>`), your
 `#[derive(JsObject)]` structs and `#[derive(PropEnum)]` enums, instances of your classes, and TSX functions
 (`Callback<A, R>`, which Rust calls at once inside a call, or later with `post` and `call_async`; TS sees
 `(value: number) => void` for a `Callback<f64>`, and `#[args(balance)] listener: Callback<f64>` names the argument,
@@ -645,8 +646,10 @@ values of the light appearance, `dark` those of the dark one, and `theme` those 
 - Values are written as in CSS. Colors are any CSS color (`#7c3aed`, `rgb(…)`, `hsl(…)`, `oklch(…)`, `white`),
   `color-mix(in oklab, var(--primary) 80%, white)`, or another token of the same appearance, `var(--primary)` (with a
   fallback: `var(--brand, #7c3aed)`). Numbers and lengths are `rem` (16 points), `px` (points), plain numbers,
-  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, and `/` (such as
-  `calc(var(--radius) - 4px)`). Fonts are font family lists:
+  `var(--radius)` (with a fallback: `var(--radius-sm, 4px)`), or `calc()` with `+`, `-`, `*`, `/` and the comparison
+  functions `min()`, `max()` and `clamp()` (such as `calc(var(--radius) - 4px)` or `max(var(--radius) - 8px, 0px)`,
+  which stops at zero). A `font-*` name is a font, but for `font-weight-*`, a number as in Tailwind 4
+  (`"font-weight-medium": "500"`). Fonts are font family lists:
   the first family that is not a generic one is used, and a generic first family (`system-ui`, `sans-serif`) is the
   system font.
 - **Your own tokens.** Any other name is a token of the app, as a variable in Tailwind's `@theme` is: `"up"` above is
@@ -724,8 +727,9 @@ The rest of the function (tokens, setups, files, modules, any other code) is kep
 even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
 `cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
 never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
-with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
-whole set.
+with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"root"`) on the web registers the set
+in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
+made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)). Native runners link the whole set.
 
 The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
 from the function as written and from its parts, and links the set whole if they register anything differently

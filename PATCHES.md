@@ -1,17 +1,17 @@
 # Our patches on nsh
 
-Base: upstream `v0.9.0` (`24aaed6cad66d4456cbaae5145694dd9c1aafae0`). The product
+Base: upstream `v0.10.0`. The product
 (fiscava/ShareX-Lite) builds branch `sharex-lite` of ShareX/nsh (also pushed to KovaForge/nsh as `kovaforge/sharex-lite`) at the pinned commit below.
-Check this list against the branch: `git log --no-merges v0.9.0..kovaforge/sharex-lite`.
+Check this list against the branch: `git log --no-merges v0.10.0..origin/sharex-lite`.
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f, then fixes 890fab619 (broken build, superseded), 5f904ade8, 7caeaaeab | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
-| 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | d1b9e6754 | Merged upstream as 03f4289ec (https://github.com/longbridge/nsh/pull/6280, 16 Dec 2026). Not in a release yet; delete this patch when the fork moves to the first release that contains it. |
-| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331 | not proposed: Hyprland-specific glue over its IPC socket |
+| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 6e062374f, 5f904ade8, 7caeaaeab | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
+| 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | dropped on `v0.10.0` upgrade | **Merged upstream** in `v0.10.0` (`03f4289ec`, https://github.com/longbridge/nsh/pull/6280). Patch removed. |
+| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331, 94d80141d | not proposed: Hyprland-specific glue over its IPC socket |
 | 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 2bbaff309, style 60d7a2c4e | not proposed yet (see Details: why no PR was opened) |
 
-Version suffix: 3d75f1d63 (`0.9.0+kovaforge.1`), 26d99fb45 (`0.9.0+kovaforge.2`).
+Version suffix: `0.9.0+kovaforge.1` (3d75f1d63), `0.9.0+kovaforge.2` (26d99fb45), `0.10.0+kovaforge.1` (v0.10.0 merge).
 
 ## Details
 

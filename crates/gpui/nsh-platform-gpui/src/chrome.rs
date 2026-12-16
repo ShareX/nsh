@@ -598,7 +598,7 @@ fn shortcut_key(vk: u16) -> Option<Key> {
         0x23 => Key::End,
         0x21 => Key::PageUp,
         0x22 => Key::PageDown,
-        // FORK PATCH: #2: VK_SNAPSHOT.
+        // VK_SNAPSHOT.
         0x2C => Key::PrintScreen,
         0xBB => Key::Char('='),
         0xBD => Key::Char('-'),
@@ -1559,6 +1559,7 @@ fn default_mac_menu(title: &str) -> Arc<[MenuItem]> {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     };
     let submenu = |label: &str, items: Vec<MenuItem>| MenuItem::Submenu {
@@ -1637,7 +1638,6 @@ fn gpui_keystroke(s: &Shortcut) -> String {
         Key::PageUp => out.push_str("pageup"),
         Key::PageDown => out.push_str("pagedown"),
         Key::F(n) => out.push_str(&format!("f{n}")),
-        // FORK PATCH: #2
         Key::PrintScreen => out.push_str("printscreen"),
     }
     out

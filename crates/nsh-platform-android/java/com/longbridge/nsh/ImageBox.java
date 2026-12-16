@@ -28,8 +28,18 @@ final class ImageBox extends View implements Node {
         decor.drawClipped(canvas, this, () -> super.draw(canvas));
     }
 
+    /** `pointerEvents` (`Box`'s codes): none and box-none let touches through to the views below (#6144). */
+    int pointerEvents;
+
+    /** Hovers follow pointerEvents as touches do: none and box-none pass them to the views below. */
+    @Override
+    protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
+        return pointerEvents != 1 && pointerEvents != 2 && super.dispatchHoverEvent(e);
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -60,9 +70,22 @@ final class ImageBox extends View implements Node {
      */
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
+    /** {@code imageRendering: "pixelated"}: enlarged pixels stay sharp squares (no bitmap filtering). */
+    private boolean pixelated;
+
+    /** Sets how the image's pixels are scaled. */
+    void setRendering(boolean pixelated) {
+        if (this.pixelated == pixelated) return;
+        this.pixelated = pixelated;
+        paint.setFilterBitmap(!pixelated);
+        if (previousPaint != null) previousPaint.setFilterBitmap(!pixelated);
+        invalidate();
+    }
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
+    /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
+    int coverWidth, coverHeight;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
@@ -124,14 +147,16 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
+    /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
+    int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
-    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
-    boolean transientSource, transientPlaceholder;
+    /** The source or the placeholder is a pixel buffer (`ImageSrc::rgba`): copied into a bitmap, not decoded. */
+    boolean pixelSource, pixelPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;
@@ -200,8 +225,41 @@ final class ImageBox extends View implements Node {
         invalidate();
     }
 
+    /**
+     * Whether it plays an animated image: an `AnimatedImageDrawable` on a hardware canvas is advanced by the
+     * RenderThread, invalidating nothing on the UI thread ({@link BackdropWatch}).
+     */
+    boolean playsAnimation() {
+        Object content = current == null ? null : current.content;
+        return content instanceof Animatable && ((Animatable) content).isRunning();
+    }
+
     private static BitmapShader shader(Bitmap bitmap) {
         return new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+    }
+
+    /**
+     * The animated image asks for its next frame: out of sight ({@link Mounter#inSight}) it pauses instead, held
+     * until it comes into sight ({@link #showHeld}). HWUI draws a window frame for any view invalidated, seen or not,
+     * and a GIF scrolled away below a page kept redrawing all of it.
+     */
+    @Override
+    public void invalidateDrawable(Drawable who) {
+        if (mounter != null && current != null && who == current.content && who instanceof Animatable
+                && !mounter.inSight(this)) {
+            ((Animatable) who).stop();
+            mounter.holdImage(this);
+            return;
+        }
+        super.invalidateDrawable(who);
+    }
+
+    /** Plays the animation paused out of sight ({@link #invalidateDrawable}) again, from the frame it stopped at. */
+    void showHeld() {
+        if (current != null && current.content instanceof Animatable && isAttachedToWindow()) {
+            ((Animatable) current.content).start();
+        }
+        invalidate();
     }
 
     @Override

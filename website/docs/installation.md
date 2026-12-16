@@ -26,44 +26,36 @@ The AppKit host is the default on macOS. Mac Catalyst (`--target catalyst`), a d
 
 Each [GitHub release](https://github.com/longbridge/nsh/releases) carries the prebuilt distribution (below) for macOS (Apple silicon and Intel), Linux (x86_64 and arm64) and Windows (x86_64 and arm64). Every way of installing it puts the same `nsh` command on your `PATH`.
 
-**macOS and Linux**, with the install script:
-
-```sh
+```sh tabs tab="macOS / Linux"
 curl -fsSL https://nsh.dev/install.sh | sh
 ```
 
-It installs the distribution to `~/.nsh` and links `~/.local/bin/nsh` to it; running it again updates it. `NSH_VERSION=v0.1.0` pins a release, `NSH_INSTALL_DIR` picks another directory.
-
-**Windows**, in PowerShell:
-
-```powershell
+```powershell tabs tab="Windows"
 irm https://nsh.dev/install.ps1 | iex
 ```
 
-It installs to `%LOCALAPPDATA%\nsh` and adds its `bin` to your user `PATH` (open a new terminal afterwards). `$env:NSH_VERSION` and `$env:NSH_INSTALL_DIR` work as above.
-
-**Homebrew** (Apple silicon Macs and x86_64 Linux):
-
-```sh
+```sh tabs tab="Homebrew"
 brew install longbridge/tap/nsh
 ```
 
-**Scoop** (x86_64 Windows):
-
-```powershell
-scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.json
+```powershell tabs tab="Scoop"
+scoop install nsh
 ```
 
-**mise** (all three):
-
-```sh
-mise use -g github:longbridge/nsh
+```sh tabs tab="mise"
+mise use nsh
 ```
+
+```yaml tabs tab="GitHub Actions"
+- uses: native-shell/setup-nsh@v1
+```
+
+The install script puts the distribution in `~/.nsh` and links `~/.local/bin/nsh` to it; running it again updates it. `NSH_VERSION=v0.1.0` pins a release, `NSH_INSTALL_DIR` picks another directory. On Windows it installs to `%LOCALAPPDATA%\nsh` and adds its `bin` to your user `PATH` (open a new terminal afterwards); `$env:NSH_VERSION` and `$env:NSH_INSTALL_DIR` work the same way. The GitHub Action is described [below](#github-actions).
 
 The archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) carry no version in their names, so `https://github.com/longbridge/nsh/releases/latest/download/<archive>` always fetches the latest. Each holds the CLI and the runtime of its own platform; the runtimes of the other platforms are [components](#components), added when they are first needed. The embedding SDKs are released alone, for native apps that embed NSH: `nsh-embed-ios.zip` and `nsh-embed-android.zip`.
 
 > [!NOTE]
-> The binaries are not signed yet. macOS quarantines files downloaded by a browser; the install script, Homebrew and mise download with `curl` and are not affected, otherwise run `xattr -dr com.apple.quarantine <dir>`. The Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later). Homebrew and Scoop install the Apple silicon, x86_64 Linux and x86_64 Windows builds; use the install script on the others.
+> The binaries are not signed yet. macOS quarantines files downloaded by a browser; the install script, Homebrew and mise download with `curl` and are not affected, otherwise run `xattr -dr com.apple.quarantine <dir>`. The Linux runtime needs glibc 2.39 and GTK 4.14 or newer (Ubuntu 24.04 and later). Homebrew installs the Apple silicon and x86_64 Linux builds; use the install script on the others.
 
 ## Components
 
@@ -90,6 +82,26 @@ nsh component remove gpui
 | `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
 A component always comes from the same build as the CLI. `nsh upgrade` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh upgrade` first.
+
+## GitHub Actions
+
+The [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) action installs `nsh` on Linux, macOS and Windows runners and adds it to `PATH`. With no inputs, `native-shell/setup-nsh@v1` installs the latest `stable` release:
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+  with:
+    version: "0.9"
+    components: android, web
+```
+
+| Input | Default | Description |
+|---|---|---|
+| `version` | `stable` | `stable` (latest release), `nightly` ([nightly build](#installing-the-nightly-build)), a partial version (`0.8`), or an exact release (`v0.9.0` or `0.9.0`). Using `@nightly` selects `nightly` without setting `version`. |
+| `components` | empty | Comma- or space-separated [components](#components) to install via `nsh component add` (e.g. `android, web`, `ios`), cached together with the distribution. |
+| `cache` | `true` | Cache the distribution and requested components via `RUNNER_TOOL_CACHE` and `actions/cache`. |
+| `token` | `github.token` | GitHub token used to resolve partial versions through the GitHub API. |
+
+Outputs: `version` (installed version, e.g. `0.9.0`), `nsh-version` (full `nsh --version` string), `tag` (resolved release tag, e.g. `v0.9.0` or `nightly`), `channel` (`stable` or `nightly`), `cachekey` (short build identifier for custom cache keys) and `cache-hit` (`true` or `false`).
 
 ## For apps written in Rust
 
@@ -185,6 +197,8 @@ nsh upgrade
 ```
 
 It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. What NSH keeps in its home (`~/.nsh` by default, the same directory) stays: installed nshm (`nshms`), their shared builds (`builds`) and a `--source` checkout (`source`). Running the install script again keeps them too. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+
+An app written for an older version may need changes. The [upgrade guide](https://nsh.dev/releases/upgrade) lists the Breaking Changes of every stable release, with their replacements: read each version after the one the app was on.
 
 ### Updating from 0.7.x on macOS
 

@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn print_screen_has_a_trigger_the_portal_binds() {
-        // FORK PATCH: #2: the key was missing, so Print Screen never registered.
+        // the key was missing, so Print Screen never registered.
         let print = Shortcut::parse("ctrl+shift+print", false).unwrap();
         assert_eq!(trigger(&print).as_deref(), Some("CTRL+SHIFT+Print"));
         assert_eq!(portal_id(&print), "ctrl+shift+prtsc");
