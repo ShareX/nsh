@@ -6926,7 +6926,10 @@ fn offscreen_renders_check_their_images() {
         granted: None,
     }));
     let image = |uri: &str| crate::canvas::CanvasOp::DrawImage {
-        image: crate::canvas::CanvasImage { uri: uri.into() },
+        image: crate::canvas::CanvasImage {
+            uri: uri.into(),
+            data: None,
+        },
         source: None,
         dest: [crate::canvas::Num::Const(0.0); 4],
     };

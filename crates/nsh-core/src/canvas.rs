@@ -687,6 +687,11 @@ pub enum CanvasTextBaseline {
 pub struct CanvasImage {
     /// URL or `asset:/path`.
     pub uri: Arc<str>,
+    /// The image's bytes when the app holds them in memory
+    /// ([`ImageSrc::rgba`](crate::element::ImageSrc::rgba)): the platforms
+    /// load these instead of [`Self::uri`], which stays the cache key.
+    // FORK PATCH: #4
+    pub data: Option<crate::ImageData>,
 }
 
 impl CanvasImage {
@@ -1651,7 +1656,13 @@ mod tests {
 
     #[test]
     fn an_image_density_is_its_file_name_s() {
-        let density = |uri: &str| CanvasImage { uri: uri.into() }.density();
+        let density = |uri: &str| {
+            CanvasImage {
+                uri: uri.into(),
+                data: None,
+            }
+            .density()
+        };
         assert_eq!(density("asset:/logo@3x.png"), 3.0);
         assert_eq!(density("https://example.com/a/b@2x.jpg"), 2.0);
         assert_eq!(density("asset:/logo.png"), 1.0);
