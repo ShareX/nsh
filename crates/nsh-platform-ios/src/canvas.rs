@@ -1110,7 +1110,10 @@ mod tests {
     fn draw(uri: &str, source: Option<[f32; 4]>) -> CanvasOp {
         let nan = Num::Const(f32::NAN);
         CanvasOp::DrawImage {
-            image: CanvasImage { uri: uri.into() },
+            image: CanvasImage {
+                uri: uri.into(),
+                data: None,
+            },
             source: source.map(|[x, y, w, h]| Bounds {
                 origin: Point::new(ScaledPixels(x), ScaledPixels(y)),
                 size: Size {

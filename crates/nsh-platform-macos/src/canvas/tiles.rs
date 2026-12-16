@@ -1196,7 +1196,10 @@ mod tests {
                 size: Size::new(ScaledPixels(64.0), ScaledPixels(64.0)),
             })
         };
-        let image = || CanvasImage { uri: SHEET.into() };
+        let image = || CanvasImage {
+            uri: SHEET.into(),
+            data: None,
+        };
         for i in 0..n {
             if i % 50 == 0 {
                 if i > 0 {

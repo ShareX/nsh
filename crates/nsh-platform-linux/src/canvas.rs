@@ -369,7 +369,8 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         for image in drawing.images() {
             if !c.images.contains_key(&image.uri) {
                 c.images.insert(image.uri.clone(), None);
-                load.push(image.uri.clone());
+                // FORK PATCH: #4 (the bytes an in-memory image travels with)
+                load.push((image.uri.clone(), image.data.clone()));
             }
         }
         c.text.borrow_mut().trim();
@@ -386,10 +387,10 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         .native()
         .and_then(|n| n.surface())
         .map_or(view.scale_factor() as f64, |s| s.scale());
-    for uri in load {
+    for (uri, data) in load {
         let weak = view.downgrade();
         let key = uri.clone();
-        crate::image::load_bitmap(surface, &uri, scale, move |result| {
+        crate::image::load_bitmap_data(surface, &uri, data, scale, move |result| {
             let Some(view) = weak.upgrade() else { return };
             let image = match result.and_then(CanvasBitmap::new) {
                 Ok(image) => image,
@@ -2859,7 +2860,10 @@ mod tests {
         ] {
             let drawing = Drawing {
                 ops: vec![CanvasOp::DrawImage {
-                    image: nsh_core::canvas::CanvasImage { uri: uri.into() },
+                    image: nsh_core::canvas::CanvasImage {
+                        uri: uri.into(),
+                        data: None,
+                    },
                     source: None,
                     dest: [c(0.0), c(0.0), nan, nan],
                 }],
@@ -3202,6 +3206,93 @@ mod tests {
             assert!(card.state().clips());
             assert!(in_sight(&near), "a canvas scaled into the bounds shows");
             assert!(!in_sight(&far), "a canvas scaled below the bounds does not");
+        });
+    }
+
+    // FORK PATCH: #4
+    #[test]
+    fn a_canvas_draws_an_in_memory_image_from_its_pixels() {
+        use nsh_core::{
+            MountItem, ROOT_ID, ViewKind,
+            element::{ImageSrc, Painter},
+            geometry::{point, size},
+        };
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 200.0, 200.0);
+            let id = 9008;
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::gtk_test::frame(10.0, 10.0, 40.0, 40.0),
+                    },
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, id);
+            // 2 x 1 pixels: red, then blue (straight RGBA).
+            let src = ImageSrc::rgba(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+            let drawing = |src: &ImageSrc| {
+                Painter::new()
+                    .draw_image_src(
+                        src,
+                        nsh_core::geometry::bounds(
+                            point(0.0.into(), 0.0.into()),
+                            size(20.0.into(), 10.0.into()),
+                        ),
+                    )
+                    .finish()
+            };
+            crate::canvas::set(&surface, &view, Arc::new(drawing(&src)));
+            let loaded = |view: &NshView| {
+                view.state()
+                    .canvas
+                    .as_ref()
+                    .is_some_and(|c| c.images.values().any(Option::is_some))
+            };
+            assert!(
+                crate::gtk_test::wait_until(|| loaded(&view)),
+                "the pixels the drawing carries are loaded, not fetched by their key"
+            );
+            let bgra = |view: &NshView| {
+                let state = view.state();
+                let bitmap = state
+                    .canvas
+                    .as_ref()
+                    .unwrap()
+                    .images
+                    .values()
+                    .flatten()
+                    .next()
+                    .unwrap();
+                let (w, h) = (bitmap.surface.width(), bitmap.surface.height());
+                let mut copy = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                {
+                    let cr = cairo::Context::new(&copy).unwrap();
+                    cr.set_source_surface(&bitmap.surface, 0.0, 0.0).unwrap();
+                    cr.paint().unwrap();
+                }
+                let data = copy.data().unwrap().to_vec();
+                (w, h, [data[0..4].to_vec(), data[4..8].to_vec()])
+            };
+            let (w, h, [first, second]) = bgra(&view);
+            assert_eq!((w, h), (2, 1));
+            // Cairo's ARGB32 on little endian: B, G, R, A.
+            assert_eq!(first, [0, 0, 255, 255], "red");
+            assert_eq!(second, [255, 0, 0, 255], "blue");
+            // Recording the same source into the next frame reloads nothing.
+            crate::canvas::set(&surface, &view, Arc::new(drawing(&src)));
+            assert!(loaded(&view), "the texture is kept by the source's key");
         });
     }
 }
