@@ -234,10 +234,10 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
     };
     // An SVG is rasterized for the screen it shows on.
     let scale = view.ns().window().map_or(2.0, |w| w.backingScaleFactor()) as f32;
-    for uri in load {
+    for (uri, data) in load {
         let view = view.clone();
         let key = uri.clone();
-        crate::image::load(surface, &uri, scale, move |result| {
+        crate::image::load_data(surface, &uri, data, scale, move |result| {
             let image = match result {
                 Ok(image) => image,
                 Err(e) => {
@@ -400,7 +400,10 @@ pub(crate) fn draw(
 
 impl CanvasState {
     /// Takes a new drawing: the images it names that are new, to load.
-    fn set_drawing(&mut self, drawing: Arc<Drawing>) -> Vec<Arc<str>> {
+    fn set_drawing(
+        &mut self,
+        drawing: Arc<Drawing>,
+    ) -> Vec<(Arc<str>, Option<nsh_core::ImageData>)> {
         let mut load = Vec::new();
         // Images no longer drawn are let go, with their parts.
         self.images
@@ -415,7 +418,8 @@ impl CanvasState {
         for image in drawing.images() {
             if !self.images.contains_key(&image.uri) {
                 self.images.insert(image.uri.clone(), None);
-                load.push(image.uri.clone());
+                // FORK PATCH: #4 (the bytes an in-memory image travels with)
+                load.push((image.uri.clone(), image.data.clone()));
             }
         }
         self.split = first_animated(&drawing.ops);
@@ -2505,7 +2509,10 @@ mod tests {
             let canvas = CanvasState {
                 drawing: Some(Arc::new(Drawing {
                     ops: vec![CanvasOp::DrawImage {
-                        image: CanvasImage { uri: uri.into() },
+                        image: CanvasImage {
+                            uri: uri.into(),
+                            data: None,
+                        },
                         source,
                         dest: [c(0.0), c(0.0), nan, nan],
                     }],
@@ -2547,6 +2554,7 @@ mod tests {
         let draw = |x: f32, at: f32| CanvasOp::DrawImage {
             image: CanvasImage {
                 uri: "asset:/sheet.png".into(),
+                data: None,
             },
             source: part(x),
             dest: [c(at), c(0.0), c(10.0), c(10.0)],

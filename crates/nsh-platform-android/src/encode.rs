@@ -2321,7 +2321,10 @@ mod tests {
         for (uri, density) in [("asset:/dot.png", 1.0), ("asset:/dot@3x.png", 3.0)] {
             let drawing = Drawing {
                 ops: vec![CanvasOp::DrawImage {
-                    image: CanvasImage { uri: uri.into() },
+                    image: CanvasImage {
+                        uri: uri.into(),
+                        data: None,
+                    },
                     source: None,
                     dest: [Num::Const(1.0), Num::Const(2.0), nan, nan],
                 }],

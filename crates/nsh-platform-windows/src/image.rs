@@ -816,6 +816,19 @@ pub(crate) fn load_bitmap(
     scale: f32,
     done: impl FnOnce(Result<CanvasBitmap, String>) + 'static,
 ) {
+    load_bitmap_data(surface, uri, None, scale, done);
+}
+
+/// [`load_bitmap`] for an image whose bytes the app holds in memory
+/// (`data`: a canvas's `ImageSrc::rgba`, whose `uri` is only its key).
+// FORK PATCH: #4
+pub(crate) fn load_bitmap_data(
+    surface: &Rc<Surface>,
+    uri: &str,
+    data: Option<nsh_core::ImageData>,
+    scale: f32,
+    done: impl FnOnce(Result<CanvasBitmap, String>) + 'static,
+) {
     let done = move |result: Result<(Picture, Lease), String>| {
         done(result.map(|(p, _)| {
             // What it was decoded at over its own size.
@@ -840,7 +853,7 @@ pub(crate) fn load_bitmap(
         uri: uri.into(),
         size: None,
         scales: nsh_core::ImageScales::NONE,
-        data: None,
+        data,
     };
     // A canvas keeps the frame itself: the load runs to its end.
     if let Some(load) = fetch(

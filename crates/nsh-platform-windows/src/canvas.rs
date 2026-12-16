@@ -261,13 +261,14 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             match c.images.get(&image.uri) {
                 None => {
                     c.images.insert(image.uri.clone(), None);
-                    load.push(image.uri.clone());
+                    // FORK PATCH: #4 (the bytes an in-memory image travels with)
+                    load.push((image.uri.clone(), image.data.clone()));
                 }
                 Some(None) if rescaled => {
-                    load.push(image.uri.clone());
+                    load.push((image.uri.clone(), image.data.clone()));
                 }
                 Some(Some(bitmap)) if rescaled && bitmap.vector => {
-                    load.push(image.uri.clone());
+                    load.push((image.uri.clone(), image.data.clone()));
                 }
                 _ => {}
             }
@@ -299,12 +300,24 @@ pub(crate) fn scale_changed(surface: &Rc<Surface>, view: &NshView, scale: f32) {
         }
         c.image_scale = scale;
         c.image_epoch = c.image_epoch.wrapping_add(1);
-        let load: Vec<Arc<str>> = c
+        let load: Vec<(Arc<str>, Option<nsh_core::ImageData>)> = c
             .images
             .iter()
             .filter_map(|(uri, bitmap)| match bitmap {
-                None => Some(uri.clone()),
-                Some(b) if b.vector => Some(uri.clone()),
+                None => Some((
+                    uri.clone(),
+                    c.drawing
+                        .as_ref()
+                        .and_then(|d| d.images().find(|i| &i.uri == uri))
+                        .and_then(|i| i.data.clone()),
+                )),
+                Some(b) if b.vector => Some((
+                    uri.clone(),
+                    c.drawing
+                        .as_ref()
+                        .and_then(|d| d.images().find(|i| &i.uri == uri))
+                        .and_then(|i| i.data.clone()),
+                )),
                 Some(_) => None,
             })
             .collect();
@@ -318,12 +331,12 @@ fn load_images(
     id: nsh_core::NodeId,
     scale: f32,
     epoch: u64,
-    load: Vec<Arc<str>>,
+    load: Vec<(Arc<str>, Option<nsh_core::ImageData>)>,
 ) {
-    for uri in load {
+    for (uri, data) in load {
         let weak = Rc::downgrade(surface);
         let key = uri.clone();
-        crate::image::load_bitmap(surface, &uri, scale, move |result| {
+        crate::image::load_bitmap_data(surface, &uri, data, scale, move |result| {
             let frame = match result {
                 Ok(frame) => frame,
                 Err(e) => {

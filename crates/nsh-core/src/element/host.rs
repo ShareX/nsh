@@ -2959,7 +2959,10 @@ impl Painter {
         dest: Bounds<Points>,
     ) -> Self {
         self.op(CanvasOp::DrawImage {
-            image: CanvasImage { uri: uri.into() },
+            image: CanvasImage {
+                uri: uri.into(),
+                data: None,
+            },
             source,
             dest: nums(dest),
         })
