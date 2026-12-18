@@ -193,7 +193,8 @@ jni = "0.21"
 ndk-context = "0.1.1"
 # Browser APIs from Rust on the web (`nsh-extra`'s modules), features per crate. `nsh`
 # runs the wasm-bindgen CLI of the exact version a runtime links: the pin keeps it.
-wasm-bindgen = "=0.2.129"
+# FORK PATCH: #5 (see `PATCHES.md`). Bump to 0.2.130 so workspaces with russh-sftp 4.0 resolve cleanly.
+wasm-bindgen = "=0.2.130"
 js-sys = "0.3.106"
 web-sys = "0.3.106"
 windows-sys = "0.61"

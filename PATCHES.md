@@ -10,6 +10,7 @@ Check this list against the branch: `git log --no-merges v0.9.0..kovaforge/share
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | d1b9e6754 | Merged upstream as 03f4289ec (https://github.com/longbridge/nsh/pull/6280, 16 Dec 2026). Not in a release yet; delete this patch when the fork moves to the first release that contains it. |
 | 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8e4ffc331 | not proposed: Hyprland-specific glue over its IPC socket |
 | 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 2bbaff309, style 60d7a2c4e | not proposed yet (see Details: why no PR was opened) |
+| 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` → `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | `sharex-nsh` branch | drop once upstream bumps `wasm-bindgen` to `0.2.130+` |
 
 Version suffix: 3d75f1d63 (`0.9.0+kovaforge.1`), 26d99fb45 (`0.9.0+kovaforge.2`).
 
