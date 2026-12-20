@@ -9,7 +9,6 @@ use crate::hyprland_global::{send, socket};
 fn select_client_address(clients_json: &str, pid: u32, title: Option<&str>) -> Option<String> {
     let clients: Vec<Value> = serde_json::from_str(clients_json).ok()?;
     let title = title.filter(|title| !title.is_empty());
-    let mut fallback = None;
     for client in &clients {
         if client["pid"].as_u64() != Some(u64::from(pid))
             || client["mapped"].as_bool() != Some(true)
@@ -23,12 +22,19 @@ fn select_client_address(clients_json: &str, pid: u32, title: Option<&str>) -> O
         }) else {
             continue;
         };
-        if title.is_some() && client["title"].as_str() == title {
-            return Some(address.to_owned());
+        match title {
+            Some(expected) if client["title"].as_str() == Some(expected) => {
+                return Some(address.to_owned());
+            }
+            Some(_) => {}
+            None => return Some(address.to_owned()),
         }
-        fallback.get_or_insert(address);
     }
-    fallback.map(str::to_owned)
+    None
+}
+
+pub(crate) fn available() -> bool {
+    socket().is_some()
 }
 
 pub(crate) fn focus_window(window: &gtk::Window) -> bool {
@@ -74,8 +80,15 @@ mod tests {
     }
 
     #[test]
+    fn returns_none_for_unmatched_non_empty_title() {
+        for title in [Some("tool dialog"), Some("Renamed"), Some("Settings")] {
+            assert_eq!(select_client_address(CLIENTS, 42, title), None);
+        }
+    }
+
+    #[test]
     fn falls_back_to_the_first_mapped_client_of_the_pid() {
-        for title in [None, Some(""), Some("tool dialog"), Some("Renamed")] {
+        for title in [None, Some("")] {
             assert_eq!(
                 select_client_address(CLIENTS, 42, title).as_deref(),
                 Some("0xabc"),
@@ -90,8 +103,13 @@ mod tests {
             {"pid": 43, "mapped": true, "title": "Tool dialog", "address": "0x222"},
             {"pid": 42, "mapped": true, "title": "ShareX", "address": "0xabc"}
         ]"#;
+        assert_eq!(select_client_address(json, 42, Some("Tool dialog")), None);
         assert_eq!(
-            select_client_address(json, 42, Some("Tool dialog")).as_deref(),
+            select_client_address(json, 42, Some("ShareX")).as_deref(),
+            Some("0xabc"),
+        );
+        assert_eq!(
+            select_client_address(json, 42, None).as_deref(),
             Some("0xabc"),
         );
         assert_eq!(select_client_address(json, 44, None), None);
@@ -110,6 +128,7 @@ mod tests {
     #[test]
     fn off_hyprland_focus_is_a_no_op() {
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            assert!(!available());
             assert!(!focus_window_title(Some("ShareX")));
         }
     }

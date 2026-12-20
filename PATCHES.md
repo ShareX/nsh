@@ -113,15 +113,20 @@ Watch on upgrade: `window.rs` `apply()` (`FORK PATCH: #6`).
 ### 7. Hyprland window focus after tray menu clicks
 
 The D-Bus tray menu event carries no XDG activation token. After GTK presents a
-window without a token, `hyprland_focus.rs` uses patch #3's socket helpers to
-query mapped clients, prefer the window's title among clients owned by this
-process, and dispatch focus by a validated address. It tries `focuswindow` and
-falls back to `hl.dsp.focus` for Lua-configured Hyprland. `window.rs` retries once
-after 50 ms when the first request fails or the window was newly shown, provided
-the window is still visible and unfocused. Background activation skips this path.
-Like #3, the fallback needs Hyprland's compositor socket. Tests in
-`hyprland_focus::tests` cover title preference, fallback, PID and mapping filters,
-malformed replies and addresses, and the no-op without a Hyprland instance.
+non-cover window without a token on Hyprland (`hyprland_focus::available()`),
+`hyprland_focus.rs` uses patch #3's socket helpers to query mapped clients owned
+by this process, require an exact title match when the window has a non-empty
+title (falling back to the first mapped client of the PID only when the title is
+missing or empty), and dispatch focus by a validated address. It tries
+`focuswindow` and falls back to `hl.dsp.focus` for Lua-configured Hyprland.
+`window.rs` skips layer-shell covers (`layer::is_cover`), skips the synchronous
+IPC call when the window was not yet visible (`!was_visible`), and schedules a
+single 50 ms retry when needed, provided the window is still visible, unfocused,
+not in the background, and not a cover. Like #3, the fallback needs Hyprland's
+compositor socket. Tests in `hyprland_focus::tests` cover exact title matching,
+no-fallback on unmatched non-empty titles, empty-title fallback, PID and mapping
+filters, malformed replies and addresses, and the no-op without a Hyprland
+instance.
 Watch on upgrade: `window.rs` and `lib.rs` (`FORK PATCH: #7`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
