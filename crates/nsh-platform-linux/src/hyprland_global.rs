@@ -46,7 +46,8 @@ thread_local! {
 }
 
 /// The IPC socket of the running Hyprland, if this is one.
-fn socket() -> Option<PathBuf> {
+pub(super) fn socket() -> Option<PathBuf> {
+    // FORK PATCH: #7
     let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
     if signature.trim().is_empty() || runtime.trim().is_empty() {
@@ -59,7 +60,8 @@ fn socket() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-fn send(socket: &PathBuf, request: &str) -> Option<String> {
+pub(super) fn send(socket: &PathBuf, request: &str) -> Option<String> {
+    // FORK PATCH: #7
     let mut stream = UnixStream::connect(socket).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_millis(500)))
