@@ -124,7 +124,27 @@ pub(crate) fn drop_token_on_press(widget: &impl IsA<gtk::Widget>) {
 
 /// Shows `window` activated, with the kept activation token if there is one.
 fn present(window: &gtk::Window) {
-    present_with(window, take_activation_token(Instant::now()));
+    let token = take_activation_token(Instant::now());
+    let had_token = token.is_some();
+    let was_visible = window.is_visible();
+    present_with(window, token);
+
+    // FORK PATCH: #7. Tray menu clicks can arrive without an activation token.
+    if !had_token {
+        let focused = crate::hyprland_focus::focus_window(window);
+        if !focused || !was_visible {
+            let window = window.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(window) = window.upgrade()
+                    && window.is_visible()
+                    && !window.is_active()
+                    && !in_background()
+                {
+                    crate::hyprland_focus::focus_window(&window);
+                }
+            });
+        }
+    }
 }
 
 /// Shows `window` activated with `token`, an XDG activation token of the
