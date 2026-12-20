@@ -11,6 +11,7 @@ Check this list against the branch: `git log --no-merges v0.10.1..HEAD`.
 | 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | bdda8d37a, bebf467ac | not proposed: Hyprland-specific glue over its IPC socket |
 | 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 865572f4c, style 30293ab51 | not proposed yet (see Details: why no PR was opened) |
 | 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | 50dcdde32 | drop once upstream bumps `wasm-bindgen` to `0.2.130+` |
+| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | this commit | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
 
 Version suffix: `0.10.1+sharex.1`.
 
@@ -89,6 +90,24 @@ Related gap, not proposed: `ImageSrc::rgba` has no partial update (`asset.rs`).
 `draw_image_part_src` over a cached buffer covers dirty sub-rects, so a patch for it
 would be new API for no need.
 Watch on upgrade: `CanvasImage` literals and the canvas `set` of each backend (`FORK PATCH: #4`).
+
+### 6. Always-on-top (`WindowLevel`) on Linux/X11
+
+Before: GTK 4 removed `gtk_window_set_keep_above`, so `window.rs` `apply()` ignored
+`diff.level` for every non-layer-shell window. Always-on-top (`WindowLevel::Floating`)
+was a no-op on Linux.
+Now: new `src/level.rs` marks `Floating`, `AboveDock`, and `ScreenSaver` with
+`nsh-always-on-top`, hooks `connect_map` once per window, and on `GdkX11Display`
+(X11 and Xwayland) sends EWMH `_NET_WM_STATE` (`ADD` / `REMOVE` `_NET_WM_STATE_ABOVE`)
+to the root window via runtime-resolved `libX11.so.6` and GDK X11 helpers (no new
+Cargo dependencies). Wayland `xdg-shell` offers no protocol for normal movable windows
+to request always-on-top, so Wayland remains a clean no-op (full-screen `aboveDock`
+covers remain handled by patch #1).
+Files: new `src/level.rs`; marked edits in `lib.rs`, `window.rs`.
+Tests: `level::tests::floating_above_dock_and_screensaver_request_above`,
+`level::tests::ewmh_client_message_matches_spec_and_xevent_size`. Runtime X11 window
+stacking was not exercised in this headless run.
+Watch on upgrade: `window.rs` `apply()` (`FORK PATCH: #6`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 

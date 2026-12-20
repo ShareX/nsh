@@ -1218,6 +1218,12 @@ fn apply(
     if let Some(progress) = &diff.progress {
         launcher_progress(surface, *progress);
     }
+    // FORK PATCH: #6. Always-on-top via EWMH `_NET_WM_STATE_ABOVE` on X11.
+    if let Some(level) = diff.level
+        && !crate::layer::is_cover(window)
+    {
+        crate::level::set_level(window, level);
+    }
 }
 
 fn set_class(window: &gtk::Window, class: &str, on: bool) {

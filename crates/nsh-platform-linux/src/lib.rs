@@ -41,6 +41,7 @@ mod key_focus;
 mod keyboard;
 mod keymap;
 mod layer; // FORK PATCH: #1
+mod level; // FORK PATCH: #6
 mod links;
 mod login_item;
 mod menu_style;
