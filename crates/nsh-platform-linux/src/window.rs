@@ -95,13 +95,32 @@ pub(crate) fn take_activation_token(now: Instant) -> Option<String> {
     (now.saturating_duration_since(given) <= ACTIVATION_TOKEN_LIFETIME).then_some(token)
 }
 
-/// Shows `window` activated, with the kept activation token if there is one
-/// (without one, on X11 or when the system gave none, GTK asks as before).
+/// Shows `window` activated, with the kept activation token if there is one.
 fn present(window: &gtk::Window) {
-    if let Some(token) = take_activation_token(Instant::now()) {
+    let token = take_activation_token(Instant::now());
+    let had_token = token.is_some();
+    let was_visible = window.is_visible();
+    if let Some(token) = token {
         window.set_startup_id(&token);
     }
     window.present();
+
+    // FORK PATCH: #7. Tray menu clicks can arrive without an activation token.
+    if !had_token {
+        let focused = crate::hyprland_focus::focus_window(window);
+        if !focused || !was_visible {
+            let window = window.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(window) = window.upgrade()
+                    && window.is_visible()
+                    && !window.is_active()
+                    && !in_background()
+                {
+                    crate::hyprland_focus::focus_window(&window);
+                }
+            });
+        }
+    }
 }
 
 // --- Running in the background ----------------------------------------------------------
