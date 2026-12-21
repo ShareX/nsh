@@ -221,6 +221,12 @@ pub struct AppOptions {
     /// rather than through the X server. On an X server with no keyboard
     /// but its own virtual ones (Xvfb) it runs as in the foreground.
     pub background: bool,
+    /// Skips realizing a surfaceless GPU renderer during [`run_app`] startup
+    /// when the app starts hidden in the tray and will not show a window right
+    /// away, avoiding eager Vulkan/GL device allocation until the first window
+    /// opens.
+    // FORK PATCH: #8
+    pub defer_renderer: bool,
 }
 
 impl Default for AppOptions {
@@ -245,6 +251,8 @@ impl Default for AppOptions {
             single_instance: false,
             file_types: Vec::new(),
             background: false,
+            // FORK PATCH: #8
+            defer_renderer: false,
         }
     }
 }
@@ -892,7 +900,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         // installing GTK style sheets, environment watchers, and the GPU
         // renderer in parallel with the engine's first commit.
         crate::system::finish_watch_environment(&view.surface);
-        if !held {
+        // FORK PATCH: #8. Silent tray-only launches defer GPU renderer realization until a window opens.
+        if should_prepare_renderer(held, options.defer_renderer) {
             prepare_renderer();
         }
         install_shortcuts(app, &window, &view.surface);
@@ -938,6 +947,11 @@ thread_local! {
 /// default since 4.16, unless `GDK_DISABLE` turns it off), else GL; any
 /// other (`cairo`) needs nothing. A guess GTK does not take costs only the
 /// time it took.
+// FORK PATCH: #8
+fn should_prepare_renderer(held: bool, defer_renderer: bool) -> bool {
+    !held && !defer_renderer
+}
+
 fn prepare_renderer() {
     unsafe extern "C" {
         fn gsk_vulkan_renderer_get_type() -> glib::ffi::GType;
@@ -1312,5 +1326,15 @@ mount(() => {
         assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
         #[cfg(feature = "dev")]
         assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    // FORK PATCH: #8
+    #[test]
+    fn defer_renderer_skips_eager_renderer_preparation() {
+        assert!(!AppOptions::default().defer_renderer);
+        assert!(should_prepare_renderer(false, false));
+        assert!(!should_prepare_renderer(false, true));
+        assert!(!should_prepare_renderer(true, false));
+        assert!(!should_prepare_renderer(true, true));
     }
 }

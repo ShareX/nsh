@@ -12,7 +12,8 @@ Check this list against the branch: `git log --no-merges v0.10.1..HEAD`.
 | 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 865572f4c, style 30293ab51 | not proposed yet (see Details: why no PR was opened) |
 | 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | 50dcdde32 | drop once upstream bumps `wasm-bindgen` to `0.2.130+` |
 | 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | this commit | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
-| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | this commit | not proposed: Hyprland-specific IPC, like #3 |
+| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | ad2220ab0 | not proposed: Hyprland-specific IPC, like #3 |
+| 8 | `nsh-platform-linux` | `run_app` always realized a surfaceless GPU renderer on startup even when starting hidden in the tray (`-silent`), holding Vulkan/GL device memory while idle with zero windows open. | ShareX-Canary silent idle RAM | this commit | candidate once measured across desktop backends |
 
 Version suffix: `0.10.1+sharex.1`.
 
@@ -128,6 +129,18 @@ no-fallback on unmatched non-empty titles, empty-title fallback, PID and mapping
 filters, malformed replies and addresses, and the no-op without a Hyprland
 instance.
 Watch on upgrade: `window.rs` and `lib.rs` (`FORK PATCH: #7`).
+
+### 8. Defer eager GPU renderer realization on silent launches
+
+Before: `run_app` always called `prepare_renderer()` during activation, opening a
+surfaceless `GskVulkanRenderer` (or GL renderer) and holding its GPU device memory even
+when the app launched hidden in the tray (`-silent`) with zero windows open.
+Now: `AppOptions::defer_renderer` (default `false`) lets a tray-only silent launch skip
+`prepare_renderer()` until the first real window realizes its own renderer, while normal
+windowed launches keep parallel eager GPU preparation unchanged.
+Files: marked edits in `crates/nsh-platform-linux/src/app.rs`.
+Tests: `app::tests::defer_renderer_skips_eager_renderer_preparation`.
+Watch on upgrade: `app.rs` `AppOptions` and `connect_activate` (`FORK PATCH: #8`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
