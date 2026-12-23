@@ -72,6 +72,7 @@ pub(crate) fn css(tokens: &Tokens) -> String {
         out.push_str(&format!(
             "
 {root_class} {{ background-color: {background}; }}
+window.nsh-transparent {root_class} {{ background-color: transparent; }}
 {scope}popover.menu > contents, {root_class} text popover > contents, {root_class} textview popover > contents {{ background-color: {popover}; color: {foreground}; border-color: {border}; }}
 {root_class} text popover > arrow, {root_class} textview popover > arrow {{ background-color: {popover}; border-color: {border}; }}
 {scope}popover.menu modelbutton, {root_class} text popover modelbutton, {root_class} textview popover modelbutton {{ color: {foreground}; }}
@@ -307,6 +308,8 @@ mod tests {
         let sheet = css(&tokens);
         assert!(sheet.contains(".nsh-light { background-color: rgba(248, 250, 252, 1); }"));
         assert!(sheet.contains(".nsh-dark { background-color: rgba(16, 19, 24, 1); }"));
+        // The root of a transparent window stays see-through (FORK PATCH: #8).
+        assert!(sheet.contains("window.nsh-transparent .nsh-dark { background-color: transparent; }"));
         assert!(sheet.contains(
             ".nsh-light text popover > contents, .nsh-light textview popover > contents { \
              background-color: rgba(241, 245, 249, 1);"

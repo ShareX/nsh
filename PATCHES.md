@@ -129,6 +129,16 @@ filters, malformed replies and addresses, and the no-op without a Hyprland
 instance.
 Watch on upgrade: `window.rs` and `lib.rs` (`FORK PATCH: #7`).
 
+## 8. Transparent windows stay transparent (Linux)
+
+The menus' style sheet paints the theme background on every root
+(`.nsh-dark`, `.nsh-light`). It is added after the system sheet at the same GTK
+priority, so it overrode the system sheet's `window.nsh-transparent` rule: a
+transparent window, such as a screen-recording frame over the desktop, was
+painted solid. `menu_style::css` now clears the root's background again inside
+`window.nsh-transparent`.
+Watch on upgrade: `menu_style.rs`.
+
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
 ## Using this fork
