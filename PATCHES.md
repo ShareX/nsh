@@ -1,20 +1,21 @@
 # Our patches on nsh
 
-Base: upstream `v0.10.1` (`b799cb02b`). The product
-(`ShareX/ShareX-Canary`) builds branch `sharex-nsh` (or `fork/v0.10.1`) of `ShareX/nsh` at the pinned commit.
-Check this list against the branch: `git log --no-merges v0.10.1..HEAD`.
+Base: upstream `v0.11.0` (`02c8f4fba`). The product
+(`ShareX/ShareX-Canary`) builds branch `fork/v0.11.0` of `ShareX/nsh` at the pinned commit.
+Check this list against the branch: `git log --no-merges v0.11.0..HEAD`.
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | c2e772205, 0200ab87e, 42f6ee5de, a590b7785 | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
+| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | fc52c83c8, 9d019908a, 5caa3f9e0, 4ab1503ed | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | dropped on `v0.10.1` | Merged upstream as 03f4289ec (https://github.com/longbridge/nsh/pull/6280, 16 Dec 2026), included in `v0.10.1`. |
-| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | bdda8d37a, bebf467ac | not proposed: Hyprland-specific glue over its IPC socket |
-| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 865572f4c, style 30293ab51 | not proposed yet (see Details: why no PR was opened) |
-| 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | 50dcdde32 | drop once upstream bumps `wasm-bindgen` to `0.2.130+` |
-| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | this commit | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
-| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | this commit | not proposed: Hyprland-specific IPC, like #3 |
+| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | c95b9742c, 23b4ba8be | not proposed: Hyprland-specific glue over its IPC socket |
+| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | b385e8be5, style dda19f09f | not proposed yet (see Details: why no PR was opened) |
+| 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | dropped on `v0.11.0` | Upstream relaxed `wasm-bindgen` to `"0.2.129"` in `v0.11.0`. |
+| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | a3f4b9781 | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
+| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | 404567167, ba612172e | not proposed: Hyprland-specific IPC, like #3 |
+| 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | 5f339de02 | not proposed yet |
 
-Version suffix: `0.10.1+sharex.1`.
+Version suffix: `0.11.0+sharex.1`.
 
 ## Details
 
