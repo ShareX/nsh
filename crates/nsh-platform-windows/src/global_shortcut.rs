@@ -99,7 +99,12 @@ pub(crate) fn answer_error(surface: &Surface, id: u32, error: &str) {
     );
 }
 
-fn add(surface: &Rc<Surface>, id: u32, modifiers: HOT_KEY_MODIFIERS, vk: u16) -> Result<(), String> {
+fn add(
+    surface: &Rc<Surface>,
+    id: u32,
+    modifiers: HOT_KEY_MODIFIERS,
+    vk: u16,
+) -> Result<(), String> {
     // SAFETY: a plain call.
     let hwnd = unsafe { GetAncestor(surface.hwnd(), GA_ROOT) };
     if hwnd.is_invalid() {
@@ -299,7 +304,8 @@ mod tests {
     // FORK PATCH: #10
     #[test]
     fn already_registered_error_has_clear_message() {
-        let err = windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0581_u32 as i32));
+        let err =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0581_u32 as i32));
         assert_eq!(
             format_register_error(&err),
             "hotkey is already registered by another application"
