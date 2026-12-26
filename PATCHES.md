@@ -14,8 +14,10 @@ Check this list against the branch: `git log --no-merges v0.11.0..HEAD`.
 | 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | a3f4b9781 | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
 | 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | 404567167, ba612172e | not proposed: Hyprland-specific IPC, like #3 |
 | 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | 5f339de02 | not proposed yet |
+| 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 2dedb2e6c | not proposed yet |
+| 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | 9343226cf | not proposed yet |
 
-Version suffix: `0.11.0+sharex.1`.
+Version suffix: `0.11.0+sharex.2`.
 
 ## Details
 
@@ -139,6 +141,44 @@ transparent window, such as a screen-recording frame over the desktop, was
 painted solid. `menu_style::css` now clears the root's background again inside
 `window.nsh-transparent`.
 Watch on upgrade: `menu_style.rs`.
+
+### 9. `Key::Pause` and `Key::ScrollLock`
+
+Cause: `crates/nsh-core/src/desktop.rs` `Key` lacked `Pause` and `ScrollLock`
+variants (unlike `PrintScreen` from patch #2), so shortcuts on those keys could
+not be parsed or mapped by platform backends.
+Now: adds `Key::Pause` (`pause`/`pausebreak`, label `Pause`) and
+`Key::ScrollLock` (`scrolllock`/`scroll`, label `ScrollLock`), returning `None`
+from `Shortcut::keystroke()`. Wires Windows (`VK_PAUSE` `0x13`, `VK_SCROLL`
+`0x91`, and `VK_CANCEL` `0x03` when `ctrl` is held with `Key::Pause`), Linux
+(`Pause`, `Scroll_Lock`), macOS (`NSPauseFunctionKey` `0xF730` / F15 key code
+113, `NSScrollLockFunctionKey` `0xF72F` / F14 key code 107), and GPUI chrome.
+Tests: `desktop::tests::shortcuts_parse`, Linux
+`global_shortcut::tests::pause_and_scroll_lock_have_triggers_the_portal_binds`,
+Windows `global_shortcut::tests::pause_and_scroll_lock_map_to_virtual_keys`.
+Windows and macOS edits are not compiled on Linux.
+Watch on upgrade: `Key` matches in `desktop.rs` and platform `chrome.rs` /
+`global_shortcut.rs` (`FORK PATCH: #9`).
+
+### 10. Global shortcut registration error reason
+
+Cause: `register_global_shortcut` only returned `Answer<bool>`, so callers could
+not distinguish invalid keystrokes, unsupported platforms, embedded windows, or
+hotkeys already taken by another application.
+Now: keeps `register_global_shortcut` unchanged and adds
+`register_global_shortcut_result(keystroke, on_press) -> Answer<Result<(), String>>`
+using `GlobalRegistration` in `element/menus.rs`. `core/components.rs` reads an
+optional `"error": PayloadValue::Str` field from the `EventKind::Menu` response,
+falling back to a generic failure string when `registered: false` omits it.
+Windows (`global_shortcut.rs`, `chrome.rs`) and Linux (`global_shortcut.rs`)
+report concrete error messages (including `ERROR_HOTKEY_ALREADY_REGISTERED` /
+`0x80070581` on Windows).
+Tests: `element::desktop::tests::register_global_shortcut_result_reports_parse_and_platform_errors`,
+`core::tests::rust_menus::rust_global_shortcut_result_reports_platform_outcome`,
+Windows `global_shortcut::tests::already_registered_error_has_clear_message`.
+Windows edits are not compiled on Linux.
+Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
+`core/components.rs`, platform `global_shortcut.rs` (`FORK PATCH: #10`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
