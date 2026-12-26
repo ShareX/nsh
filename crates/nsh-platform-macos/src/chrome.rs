@@ -2009,6 +2009,9 @@ fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
         Key::PageDown => function(0xF72D),
         // NSPrintScreenFunctionKey.
         Key::PrintScreen => function(0xF72E),
+        // FORK PATCH: #9. NSPauseFunctionKey, NSScrollLockFunctionKey.
+        Key::Pause => function(0xF730),
+        Key::ScrollLock => function(0xF72F),
     };
     let mut mask = NSEventModifierFlags::empty();
     for (on, flag) in [

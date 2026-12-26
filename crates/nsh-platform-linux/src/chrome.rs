@@ -662,6 +662,9 @@ pub(crate) fn accelerator(shortcut: &Shortcut) -> Option<String> {
         Key::PageDown => "Page_Down".into(),
         Key::F(n) => format!("F{n}"),
         Key::PrintScreen => "Print".into(),
+        // FORK PATCH: #9
+        Key::Pause => "Pause".into(),
+        Key::ScrollLock => "Scroll_Lock".into(),
     };
     out.push_str(&key);
     Some(out)
