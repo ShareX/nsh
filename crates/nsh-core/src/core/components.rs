@@ -10021,7 +10021,15 @@ impl<M: TextEngine> Core<M> {
                     _ => None,
                 };
                 if let Some(registered) = registered {
-                    menus.borrow_mut().registered(item, registered);
+                    // FORK PATCH: #10
+                    let error = match payload {
+                        EventPayload::Map(entries) => entries.iter().find_map(|(k, v)| match v {
+                            crate::PayloadValue::Str(s) if *k == "error" => Some(s.as_str()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    menus.borrow_mut().registered(item, registered, error);
                     self.apply_actions();
                     return true;
                 }

@@ -76,13 +76,39 @@ pub(crate) struct AppMenu {
 /// The tray click's handler, given the icon's frame on the screen.
 pub(crate) type TrayClickHandler = Rc<dyn Fn(Option<Bounds<Points>>)>;
 
+// FORK PATCH: #10
+/// The pending registration answer of a global shortcut.
+pub(crate) enum GlobalRegistration {
+    Bool(AnswerSlot<bool>),
+    Result(AnswerSlot<Result<(), String>>),
+}
+
+impl GlobalRegistration {
+    pub(crate) fn deliver(&self, registered: bool, error: Option<&str>) {
+        match self {
+            GlobalRegistration::Bool(slot) => slot.borrow_mut().deliver(registered),
+            GlobalRegistration::Result(slot) => {
+                let value = if registered {
+                    Ok(())
+                } else {
+                    Err(error
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("global shortcut registration failed")
+                        .to_owned())
+                };
+                slot.borrow_mut().deliver(value);
+            }
+        }
+    }
+}
+
 /// A global shortcut a view registered.
 pub(crate) struct Global {
     pub(crate) id: u32,
     pub(crate) shortcut: Shortcut,
     pub(crate) on_press: MenuHandler,
-    /// Settled with whether the system took it, once it says.
-    pub(crate) registered: Option<AnswerSlot<bool>>,
+    /// Settled with whether the system took it (and why not, if requested).
+    pub(crate) registered: Option<GlobalRegistration>,
 }
 
 impl ViewMenus {
@@ -121,12 +147,13 @@ impl ViewMenus {
 
     /// Settles global shortcut `id`'s registration; one the system refused
     /// is forgotten.
-    pub(crate) fn registered(&mut self, id: u32, registered: bool) {
+    // FORK PATCH: #10
+    pub(crate) fn registered(&mut self, id: u32, registered: bool, error: Option<&str>) {
         let Some(index) = self.globals.iter().position(|g| g.id == id) else {
             return;
         };
         if let Some(slot) = self.globals[index].registered.take() {
-            slot.borrow_mut().deliver(registered);
+            slot.deliver(registered, error);
         }
         if !registered {
             self.globals.remove(index);

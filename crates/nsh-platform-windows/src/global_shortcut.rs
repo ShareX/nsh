@@ -54,18 +54,23 @@ thread_local! {
 }
 
 /// Registers `shortcut` as the app's `id` on `surface`'s window and reports
-/// whether Windows took it.
+/// whether Windows took it (and why not, on failure).
+// FORK PATCH: #10
 pub(crate) fn register(surface: &Rc<Surface>, id: u32, shortcut: &Shortcut) {
     // An id the app registers again replaces its earlier hot key.
     unregister(surface, id);
-    let registered = match shortcut_virtual_key(shortcut) {
+    let result = match shortcut_virtual_key(shortcut) {
         Some(vk) => add(surface, id, modifiers(shortcut), vk),
         None => {
-            log::warn!("global shortcut: Windows has no key for {:?}", shortcut.key);
-            false
+            let reason = format!("Windows has no key for {:?}", shortcut.key);
+            log::warn!("global shortcut: {reason}");
+            Err(reason)
         }
     };
-    answer(surface, id, registered);
+    match result {
+        Ok(()) => answer(surface, id, true),
+        Err(reason) => answer_error(surface, id, &reason),
+    }
 }
 
 /// Tells the app whether its shortcut `id` is registered.
@@ -80,20 +85,35 @@ pub(crate) fn answer(surface: &Surface, id: u32, registered: bool) {
     );
 }
 
-fn add(surface: &Rc<Surface>, id: u32, modifiers: HOT_KEY_MODIFIERS, vk: u16) -> bool {
+// FORK PATCH: #10
+/// Tells the app that its shortcut `id` failed to register and why.
+pub(crate) fn answer_error(surface: &Surface, id: u32, error: &str) {
+    surface.event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![
+            ("id", PayloadValue::Number(f64::from(id))),
+            ("registered", PayloadValue::Bool(false)),
+            ("error", PayloadValue::Str(error.to_owned())),
+        ]),
+    );
+}
+
+fn add(surface: &Rc<Surface>, id: u32, modifiers: HOT_KEY_MODIFIERS, vk: u16) -> Result<(), String> {
     // SAFETY: a plain call.
     let hwnd = unsafe { GetAncestor(surface.hwnd(), GA_ROOT) };
     if hwnd.is_invalid() {
-        return false;
+        return Err("window has no valid top-level root handle".to_owned());
     }
     let Some(hot_key) = next_id() else {
         log::warn!("global shortcut: no hot key id left");
-        return false;
+        return Err("no hot key id left".to_owned());
     };
     // SAFETY: a window of this thread.
     if let Err(err) = unsafe { RegisterHotKey(Some(hwnd), hot_key, modifiers, u32::from(vk)) } {
+        let reason = format_register_error(&err);
         log::info!("global shortcut: refused: {err}");
-        return false;
+        return Err(reason);
     }
     HOT_KEYS.with(|h| {
         h.borrow_mut().push(HotKey {
@@ -103,7 +123,16 @@ fn add(surface: &Rc<Surface>, id: u32, modifiers: HOT_KEY_MODIFIERS, vk: u16) ->
             surface: Rc::downgrade(surface),
         })
     });
-    true
+    Ok(())
+}
+
+// FORK PATCH: #10
+fn format_register_error(err: &windows::core::Error) -> String {
+    if err.code().0 as u32 == 0x8007_0581 {
+        "hotkey is already registered by another application".to_owned()
+    } else {
+        err.to_string()
+    }
 }
 
 /// An id no hot key has: ids are not reused while the app has a hot key with
@@ -264,6 +293,16 @@ mod tests {
         assert_eq!(
             shortcut_virtual_key(&Shortcut::parse("scrolllock", false).unwrap()),
             Some(0x91)
+        );
+    }
+
+    // FORK PATCH: #10
+    #[test]
+    fn already_registered_error_has_clear_message() {
+        let err = windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0581_u32 as i32));
+        assert_eq!(
+            format_register_error(&err),
+            "hotkey is already registered by another application"
         );
     }
 }

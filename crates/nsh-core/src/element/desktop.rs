@@ -2110,19 +2110,51 @@ pub fn set_dock_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 /// binds it in its own configuration
 /// (`bind = …, global, <app id>:<shortcut>`).
 pub fn register_global_shortcut(keystroke: &str, on_press: impl Fn() + 'static) -> Answer<bool> {
+    let (answer, slot) = Answer::new();
+    register_global_shortcut_with(
+        keystroke,
+        on_press,
+        super::menus::GlobalRegistration::Bool(slot),
+    );
+    answer
+}
+
+// FORK PATCH: #10
+/// Registers `keystroke` system-wide like [`register_global_shortcut`],
+/// answering `Ok(())` when the system took it or `Err(reason)` when the
+/// keystroke is invalid, the platform is unsupported, or the system refused it.
+pub fn register_global_shortcut_result(
+    keystroke: &str,
+    on_press: impl Fn() + 'static,
+) -> Answer<Result<(), String>> {
+    let (answer, slot) = Answer::new();
+    register_global_shortcut_with(
+        keystroke,
+        on_press,
+        super::menus::GlobalRegistration::Result(slot),
+    );
+    answer
+}
+
+fn register_global_shortcut_with(
+    keystroke: &str,
+    on_press: impl Fn() + 'static,
+    registration: super::menus::GlobalRegistration,
+) {
     let shortcut = match Shortcut::parse(keystroke, super::os() == Os::MacOs) {
         Ok(shortcut) => shortcut,
         Err(e) => {
             log::warn!("register_global_shortcut: {e}");
-            let (answer, slot) = Answer::new();
-            slot.borrow_mut().deliver(false);
-            return answer;
+            registration.deliver(false, Some(&e.to_string()));
+            return;
         }
     };
-    let (answer, slot) = Answer::new();
     if !desktop_os() {
-        slot.borrow_mut().deliver(false);
-        return answer;
+        registration.deliver(
+            false,
+            Some("global shortcuts are not supported on this platform"),
+        );
+        return;
     }
     unregister_where(|g| g.shortcut == shortcut);
     let menus = super::view_menus();
@@ -2134,13 +2166,12 @@ pub fn register_global_shortcut(keystroke: &str, on_press: impl Fn() + 'static) 
             id,
             shortcut,
             on_press: Rc::new(move || owner.run(&on_press)),
-            registered: Some(slot),
+            registered: Some(registration),
         });
         id
     };
     cleanup(move || unregister_where(|g| g.id == id));
     super::desktop_command(DesktopCommand::RegisterGlobalShortcut { id, shortcut });
-    answer
 }
 
 /// Gives back `keystroke`, registered with [`register_global_shortcut`]
@@ -2170,7 +2201,7 @@ fn unregister_where(remove: impl Fn(&super::menus::Global) -> bool) {
     };
     for g in removed {
         if let Some(slot) = g.registered {
-            slot.borrow_mut().deliver(false);
+            slot.deliver(false, Some("global shortcut was unregistered"));
         }
         super::desktop_command(DesktopCommand::UnregisterGlobalShortcut(g.id));
     }
@@ -2206,6 +2237,32 @@ mod tests {
         match std::pin::pin!(answer).poll(&mut cx) {
             std::task::Poll::Ready(taken) => assert!(!taken),
             std::task::Poll::Pending => panic!("the answer was to be delivered at once"),
+        }
+    }
+
+    // FORK PATCH: #10
+    #[test]
+    fn register_global_shortcut_result_reports_parse_and_platform_errors() {
+        let runtime = crate::element::Runtime::default();
+        runtime.set_environment(crate::element::Environment::default());
+        let _entered = runtime.enter();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        let parse_answer = register_global_shortcut_result("ctrl+alt+notakey", || {});
+        match std::pin::pin!(parse_answer).poll(&mut cx) {
+            std::task::Poll::Ready(Err(err)) => {
+                assert!(err.contains("notakey"), "unexpected parse error: {err}");
+            }
+            other => panic!("expected immediate parse error, got {other:?}"),
+        }
+
+        let unsupported_answer = register_global_shortcut_result("ctrl+alt+p", || {});
+        match std::pin::pin!(unsupported_answer).poll(&mut cx) {
+            std::task::Poll::Ready(Err(err)) => {
+                assert_eq!(err, "global shortcuts are not supported on this platform");
+            }
+            other => panic!("expected immediate unsupported error, got {other:?}"),
         }
     }
 }
