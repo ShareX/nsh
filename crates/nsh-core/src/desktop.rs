@@ -364,6 +364,11 @@ pub enum Key {
     F(u8),
     /// Print Screen (Windows `VK_SNAPSHOT`, X11 `Print`)..
     PrintScreen,
+    // FORK PATCH: #9
+    /// Pause / Break (Windows `VK_PAUSE`, X11 `Pause`).
+    Pause,
+    /// Scroll Lock (Windows `VK_SCROLL`, X11 `Scroll_Lock`).
+    ScrollLock,
 }
 
 impl Key {
@@ -395,6 +400,9 @@ impl Key {
             Key::PageDown => "PgDn".into(),
             Key::F(n) => format!("F{n}"),
             Key::PrintScreen => "PrtSc".into(),
+            // FORK PATCH: #9
+            Key::Pause => "Pause".into(),
+            Key::ScrollLock => "ScrollLock".into(),
         }
     }
 }
@@ -504,6 +512,8 @@ impl Shortcut {
             Key::PageDown => keymap::Key::PageDown,
             Key::F(n) => keymap::Key::F(n),
             Key::PrintScreen => return None,
+            // FORK PATCH: #9
+            Key::Pause | Key::ScrollLock => return None,
         };
         let modifiers = Modifiers {
             ctrl: self.ctrl,
@@ -531,6 +541,13 @@ impl std::error::Error for ShortcutError {}
 fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
     if matches!(key, "printscreen" | "print" | "prtsc") {
         return Ok(Key::PrintScreen);
+    }
+    // FORK PATCH: #9
+    if matches!(key, "pause" | "pausebreak") {
+        return Ok(Key::Pause);
+    }
+    if matches!(key, "scrolllock" | "scroll") {
+        return Ok(Key::ScrollLock);
     }
     Ok(match keymap::parse_key(text, key)? {
         keymap::Key::Char(' ') => Key::Space,
@@ -1914,6 +1931,21 @@ mod tests {
         // `nsh/keymap` has no such key: the label stays the plain one.
         assert_eq!(print.label_for(Os::MacOs), print.label());
         assert!(!print.edits_text());
+        // FORK PATCH: #9
+        for name in ["pause", "Pause", "pausebreak"] {
+            assert_eq!(Key::parse(name), Some(Key::Pause), "{name}");
+        }
+        for name in ["scrolllock", "ScrollLock", "scroll"] {
+            assert_eq!(Key::parse(name), Some(Key::ScrollLock), "{name}");
+        }
+        let pause = Shortcut::parse("ctrl+pause", false).unwrap();
+        assert_eq!(pause.label(), "Ctrl+Pause");
+        assert_eq!(pause.label_for(Os::MacOs), pause.label());
+        assert!(!pause.edits_text());
+        let scroll = Shortcut::parse("alt+scrolllock", false).unwrap();
+        assert_eq!(scroll.label(), "Alt+ScrollLock");
+        assert_eq!(scroll.label_for(Os::MacOs), scroll.label());
+        assert!(!scroll.edits_text());
         // The plus key is the `=` key.
         assert_eq!(
             Shortcut::parse("ctrl+plus", false),

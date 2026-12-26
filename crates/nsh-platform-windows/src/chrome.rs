@@ -3153,6 +3153,10 @@ pub(crate) fn shortcut_key(vk: u16) -> Option<Key> {
         _ if (VK_F1.0..=VK_F24.0).contains(&vk) => Key::F((vk - VK_F1.0 + 1) as u8),
         // VK_SNAPSHOT.
         0x2C => Key::PrintScreen,
+        // FORK PATCH: #9
+        // VK_PAUSE, VK_SCROLL.
+        0x13 => Key::Pause,
+        0x91 => Key::ScrollLock,
         _ => match k {
             VK_RETURN => Key::Enter,
             VK_ESCAPE => Key::Escape,
