@@ -151,7 +151,8 @@ fn schedule() {
 
 /// Answers every global not answered yet: registered when `registered`
 /// holds for its portal id; those refused are dropped.
-fn answer(registered: impl Fn(&str) -> bool) {
+// FORK PATCH: #10
+fn answer_with_error(registered: impl Fn(&str) -> bool, error: Option<&str>) {
     let answers: Vec<(Weak<Surface>, u32, bool)> = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let answers: Vec<(Weak<Surface>, u32, bool)> = s
@@ -173,14 +174,14 @@ fn answer(registered: impl Fn(&str) -> bool) {
     });
     for (surface, id, registered) in answers {
         if let Some(surface) = surface.upgrade() {
-            surface.event(
-                ROOT_ID,
-                EventKind::Menu,
-                EventPayload::Map(vec![
-                    ("id", PayloadValue::Number(f64::from(id))),
-                    ("registered", PayloadValue::Bool(registered)),
-                ]),
-            );
+            let mut fields = vec![
+                ("id", PayloadValue::Number(f64::from(id))),
+                ("registered", PayloadValue::Bool(registered)),
+            ];
+            if !registered && let Some(msg) = error {
+                fields.push(("error", PayloadValue::Str(msg.to_owned())));
+            }
+            surface.event(ROOT_ID, EventKind::Menu, EventPayload::Map(fields));
         }
     }
 }
@@ -196,7 +197,10 @@ fn bind() {
     });
     connect(move |bus| {
         let Some(bus) = bus else {
-            return answer(|_| false);
+            return answer_with_error(
+                |_| false,
+                Some("no D-Bus session bus available for global shortcuts"),
+            );
         };
         if !current(generation) {
             return;
@@ -222,7 +226,10 @@ fn bound(bus: &gio::DBusConnection, session: &str, generation: u64, bound: Optio
     }
     let Some(bound) = bound else {
         close_session(bus, session);
-        return answer(|_| false);
+        return answer_with_error(
+            |_| false,
+            Some("desktop portal refused or cancelled global shortcut binding"),
+        );
     };
     let old = STATE.with(|s| s.borrow_mut().session.replace(session.to_owned()));
     if let Some(old) = old.filter(|old| old != session) {
@@ -231,7 +238,10 @@ fn bound(bus: &gio::DBusConnection, session: &str, generation: u64, bound: Optio
     // FORK PATCH: #3. Hyprland fires a portal shortcut only for a key bound to
     // its `global` dispatcher: bind the ones the portal accepted.
     let bound = hyprland_bind(bound);
-    answer(|id| bound.iter().any(|b| b == id));
+    answer_with_error(
+        |id| bound.iter().any(|b| b == id),
+        Some("desktop portal or compositor did not bind this shortcut"),
+    );
 }
 
 /// FORK PATCH: #3. Binds the portal's `bound` ids in Hyprland, returning those
@@ -336,7 +346,10 @@ fn create_session(bus: &gio::DBusConnection, generation: u64) {
             }
             let Some(session) = session else {
                 log::warn!("nsh: the desktop portal has no global shortcuts session");
-                return answer(|_| false);
+                return answer_with_error(
+                    |_| false,
+                    Some("desktop portal has no global shortcuts session"),
+                );
             };
             bind_shortcuts(bus, &session, generation);
         },
@@ -384,7 +397,10 @@ fn bind_shortcuts(bus: &gio::DBusConnection, session: &str, generation: u64) {
     });
     let handle = session.to_owned();
     let Ok(session) = glib::variant::ObjectPath::try_from(session.to_owned()) else {
-        return answer(|_| false);
+        return answer_with_error(
+            |_| false,
+            Some("desktop portal returned an invalid session path"),
+        );
     };
     request(
         bus,

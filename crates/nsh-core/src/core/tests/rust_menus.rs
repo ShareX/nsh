@@ -826,3 +826,79 @@ fn rust_tray_and_global_shortcuts_run_their_handlers() {
     let batch = c.commit().unwrap();
     assert!(texts_of(&batch).contains(&"click true".to_owned()));
 }
+
+// FORK PATCH: #10
+#[component]
+fn GlobalShortcutResults() -> impl IntoElement {
+    let log = signal(String::from("pending"));
+    let ok = crate::element::desktop::register_global_shortcut_result("ctrl+alt+1", || {});
+    let with_err = crate::element::desktop::register_global_shortcut_result("ctrl+alt+2", || {});
+    let generic_err = crate::element::desktop::register_global_shortcut_result("ctrl+alt+3", || {});
+    spawn(async move {
+        let a = match ok.await {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("err:{e}"),
+        };
+        let b = match with_err.await {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("err:{e}"),
+        };
+        let d = match generic_err.await {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("err:{e}"),
+        };
+        log.set(format!("{a}|{b}|{d}"));
+    });
+    view().child(text(move || log.get()))
+}
+
+#[test]
+fn rust_global_shortcut_result_reports_platform_outcome() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<GlobalShortcutResults>());
+    let batch = c.commit().unwrap();
+    let mut ids: Vec<u32> = batch
+        .items
+        .iter()
+        .filter_map(desktop)
+        .filter_map(|cmd| match cmd {
+            DesktopCommand::RegisterGlobalShortcut { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids.len(), 3);
+
+    let n = |id: u32| PayloadValue::Number(f64::from(id));
+    assert!(menu_event(
+        &mut c,
+        vec![("id", n(ids[0])), ("registered", PayloadValue::Bool(true))]
+    ));
+    assert!(menu_event(
+        &mut c,
+        vec![
+            ("id", n(ids[1])),
+            ("registered", PayloadValue::Bool(false)),
+            ("error", PayloadValue::Str("already registered".into())),
+        ]
+    ));
+    assert!(menu_event(
+        &mut c,
+        vec![("id", n(ids[2])), ("registered", PayloadValue::Bool(false))]
+    ));
+
+    let expected = "ok|err:already registered|err:global shortcut registration failed";
+    let mut shown = c.commit().map(|b| texts_of(&b)).unwrap_or_default();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !shown.contains(&expected.to_owned()) {
+        assert!(std::time::Instant::now() < end, "unexpected: {shown:?}");
+        c.run_component_tasks();
+        if let Some(batch) = c.commit() {
+            shown.extend(texts_of(&batch));
+        }
+    }
+}

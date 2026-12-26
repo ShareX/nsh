@@ -486,7 +486,12 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             | DesktopCommand::ClosePopupMenu
             | DesktopCommand::SetMenuLabels(_) => {}
             DesktopCommand::RegisterGlobalShortcut { id, .. } => {
-                crate::global_shortcut::answer(surface, *id, false);
+                // FORK PATCH: #10
+                crate::global_shortcut::answer_error(
+                    surface,
+                    *id,
+                    "global shortcuts require a top-level window",
+                );
                 return;
             }
             _ => return,
