@@ -58,7 +58,7 @@ thread_local! {
 pub(crate) fn register(surface: &Rc<Surface>, id: u32, shortcut: &Shortcut) {
     // An id the app registers again replaces its earlier hot key.
     unregister(surface, id);
-    let registered = match virtual_key(shortcut.key) {
+    let registered = match shortcut_virtual_key(shortcut) {
         Some(vk) => add(surface, id, modifiers(shortcut), vk),
         None => {
             log::warn!("global shortcut: Windows has no key for {:?}", shortcut.key);
@@ -195,6 +195,14 @@ fn modifiers(shortcut: &Shortcut) -> HOT_KEY_MODIFIERS {
     m
 }
 
+// FORK PATCH: #9. On Windows, Ctrl+Pause is Control-Break (VK_CANCEL).
+fn shortcut_virtual_key(shortcut: &Shortcut) -> Option<u16> {
+    if shortcut.key == Key::Pause && shortcut.ctrl {
+        return Some(0x03);
+    }
+    virtual_key(shortcut.key)
+}
+
 /// The virtual key of `key`. Letters and digits have fixed keys; other
 /// characters are looked up in the keyboard layout, so `;` is the key that
 /// types it there, then on the US layout, as menu shortcuts read keys.
@@ -238,5 +246,24 @@ mod tests {
             ..Shortcut::key(Key::Char('k'))
         };
         assert_eq!(modifiers(&shortcut), MOD_NOREPEAT | MOD_CONTROL | MOD_ALT);
+    }
+
+    // FORK PATCH: #9
+    #[test]
+    fn pause_and_scroll_lock_map_to_virtual_keys() {
+        assert_eq!(virtual_key(Key::Pause), Some(0x13));
+        assert_eq!(virtual_key(Key::ScrollLock), Some(0x91));
+        assert_eq!(
+            shortcut_virtual_key(&Shortcut::parse("ctrl+pause", false).unwrap()),
+            Some(0x03)
+        );
+        assert_eq!(
+            shortcut_virtual_key(&Shortcut::parse("pause", false).unwrap()),
+            Some(0x13)
+        );
+        assert_eq!(
+            shortcut_virtual_key(&Shortcut::parse("scrolllock", false).unwrap()),
+            Some(0x91)
+        );
     }
 }
