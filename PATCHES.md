@@ -1,20 +1,23 @@
 # Our patches on nsh
 
-Base: upstream `v0.10.1` (`b799cb02b`). The product
-(`ShareX/ShareX-Canary`) builds branch `sharex-nsh` (or `fork/v0.10.1`) of `ShareX/nsh` at the pinned commit.
-Check this list against the branch: `git log --no-merges v0.10.1..HEAD`.
+Base: upstream `v0.11.1` (`9b9260cd8`). Products pin exact commits on branch `fork/v0.11.1` of `ShareX/nsh`.
+(`fork/v0.11.0` stays intact for `ShareX/ShareX-Canary` until it upgrades.)
+Check this list against the branch: `git log --no-merges v0.11.1..HEAD`.
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | c2e772205, 0200ab87e, 42f6ee5de, a590b7785 | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
+| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 57cd0541d, 98531f275, a949dee02, f4ccf5d1d | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | dropped on `v0.10.1` | Merged upstream as 03f4289ec (https://github.com/longbridge/nsh/pull/6280, 16 Dec 2026), included in `v0.10.1`. |
-| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | bdda8d37a, bebf467ac | not proposed: Hyprland-specific glue over its IPC socket |
-| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 865572f4c, style 30293ab51 | not proposed yet (see Details: why no PR was opened) |
-| 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | 50dcdde32 | drop once upstream bumps `wasm-bindgen` to `0.2.130+` |
-| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | this commit | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
-| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | this commit | not proposed: Hyprland-specific IPC, like #3 |
+| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 8c0e08143, 92aee80ff | not proposed: Hyprland-specific glue over its IPC socket |
+| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 79ab64155, style 25f75047f | not proposed yet (see Details: why no PR was opened) |
+| 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | dropped on `v0.11.0` | Upstream relaxed `wasm-bindgen` to `"0.2.129"` in `v0.11.0`. |
+| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | f7bf5aa5e | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
+| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | bfae7480a, c1d1e1c44 | not proposed: Hyprland-specific IPC, like #3 |
+| 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | dropped on `v0.11.1` | Fixed upstream in `v0.11.1` (#7524): `window.nsh-transparent {root_class} { background: none; }` with snapshot test `a_transparent_window_has_no_ground`. |
+| 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 1836f7391 | not proposed yet |
+| 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | d87eac3d0, style 59ba2dce6 | not proposed yet |
 
-Version suffix: `0.10.1+sharex.1`.
+Version suffix: `0.11.1+sharex.1`.
 
 ## Details
 
@@ -119,15 +122,60 @@ by this process, require an exact title match when the window has a non-empty
 title (falling back to the first mapped client of the PID only when the title is
 missing or empty), and dispatch focus by a validated address. It tries
 `focuswindow` and falls back to `hl.dsp.focus` for Lua-configured Hyprland.
-`window.rs` skips layer-shell covers (`layer::is_cover`), skips the synchronous
-IPC call when the window was not yet visible (`!was_visible`), and schedules a
-single 50 ms retry when needed, provided the window is still visible, unfocused,
-not in the background, and not a cover. Like #3, the fallback needs Hyprland's
-compositor socket. Tests in `hyprland_focus::tests` cover exact title matching,
-no-fallback on unmatched non-empty titles, empty-title fallback, PID and mapping
-filters, malformed replies and addresses, and the no-op without a Hyprland
+`window.rs` keeps upstream `v0.11.1`'s `present_with(window, token)` intact for
+tokenized activations (#8015), skips layer-shell covers (`layer::is_cover`), skips the
+synchronous IPC call when the window was not yet visible (`!was_visible`), and
+schedules a single 50 ms retry when needed, provided the window is still visible,
+unfocused, not in the background, and not a cover. Like #3, the fallback needs
+Hyprland's compositor socket. Tests in `hyprland_focus::tests` cover exact title
+matching, no-fallback on unmatched non-empty titles, empty-title fallback, PID and
+mapping filters, malformed replies and addresses, and the no-op without a Hyprland
 instance.
 Watch on upgrade: `window.rs` and `lib.rs` (`FORK PATCH: #7`).
+
+### 8. Transparent windows stay transparent (Linux)
+
+Dropped on `v0.11.1`: upstream fixed this in #7524 with
+`window.nsh-transparent {root_class} { background: none; }` and snapshot test
+`menu_style::tests::a_transparent_window_has_no_ground`.
+
+### 9. `Key::Pause` and `Key::ScrollLock`
+
+Cause: `crates/nsh-core/src/desktop.rs` `Key` lacked `Pause` and `ScrollLock`
+variants (unlike `PrintScreen` from patch #2), so shortcuts on those keys could
+not be parsed or mapped by platform backends.
+Now: adds `Key::Pause` (`pause`/`pausebreak`, label `Pause`) and
+`Key::ScrollLock` (`scrolllock`/`scroll`, label `ScrollLock`), returning `None`
+from `Shortcut::keystroke()`. Wires Windows (`VK_PAUSE` `0x13`, `VK_SCROLL`
+`0x91`, and `VK_CANCEL` `0x03` when `ctrl` is held with `Key::Pause`), Linux
+(`Pause`, `Scroll_Lock`), macOS (`NSPauseFunctionKey` `0xF730` / F15 key code
+113, `NSScrollLockFunctionKey` `0xF72F` / F14 key code 107), and GPUI chrome.
+Tests: `desktop::tests::shortcuts_parse`, Linux
+`global_shortcut::tests::pause_and_scroll_lock_have_triggers_the_portal_binds`,
+Windows `global_shortcut::tests::pause_and_scroll_lock_map_to_virtual_keys`.
+Windows and macOS edits are not compiled on Linux.
+Watch on upgrade: `Key` matches in `desktop.rs` and platform `chrome.rs` /
+`global_shortcut.rs` (`FORK PATCH: #9`).
+
+### 10. Global shortcut registration error reason
+
+Cause: `register_global_shortcut` only returned `Answer<bool>`, so callers could
+not distinguish invalid keystrokes, unsupported platforms, embedded windows, or
+hotkeys already taken by another application.
+Now: keeps `register_global_shortcut` unchanged and adds
+`register_global_shortcut_result(keystroke, on_press) -> Answer<Result<(), String>>`
+using `GlobalRegistration` in `element/menus.rs`. `core/components.rs` reads an
+optional `"error": PayloadValue::Str` field from the `EventKind::Menu` response,
+falling back to a generic failure string when `registered: false` omits it.
+Windows (`global_shortcut.rs`, `chrome.rs`) and Linux (`global_shortcut.rs`)
+report concrete error messages (including `ERROR_HOTKEY_ALREADY_REGISTERED` /
+`0x80070581` on Windows).
+Tests: `element::desktop::tests::register_global_shortcut_result_reports_parse_and_platform_errors`,
+`core::tests::rust_menus::rust_global_shortcut_result_reports_platform_outcome`,
+Windows `global_shortcut::tests::already_registered_error_has_clear_message`.
+Windows edits are not compiled on Linux.
+Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
+`core/components.rs`, platform `global_shortcut.rs` (`FORK PATCH: #10`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
