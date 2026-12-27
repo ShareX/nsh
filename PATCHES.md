@@ -16,8 +16,9 @@ Check this list against the branch: `git log --no-merges v0.11.0..HEAD`.
 | 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | 5f339de02 | not proposed yet |
 | 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 2dedb2e6c | not proposed yet |
 | 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | 9343226cf | not proposed yet |
+| 11 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | `TrayClickEvent` did not say which click it was, and only primary clicks were reported, so an app's middle and double click actions could not run. | ShareX-Canary#2103 | 2288b6640 | not proposed yet |
 
-Version suffix: `0.11.0+sharex.2`.
+Version suffix: `0.11.0+sharex.3`.
 
 ## Details
 
@@ -179,6 +180,21 @@ Windows `global_shortcut::tests::already_registered_error_has_clear_message`.
 Windows edits are not compiled on Linux.
 Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
 `core/components.rs`, platform `global_shortcut.rs` (`FORK PATCH: #10`).
+
+### 11. Tray middle and double clicks
+
+Before: only primary tray clicks reached `Tray::on_click`, with no way to tell
+which click it was.
+Now: `TrayClickEvent` has `kind` (`TrayClickKind::Primary`, `Middle`, `Double`)
+and `Tray::on_other_click` receives the middle and double clicks, so `on_click`
+behaves as before. The platform sends `"kind"` in the `EventKind::Menu` payload.
+Windows reports both (`WM_MBUTTONUP`, `WM_LBUTTONDBLCLK`; a double click still
+reports a primary click before and after, which the app separates). Linux reports
+a middle click where the panel calls `SecondaryActivate`; macOS reports neither.
+Rust only: the TS `Tray` has no `onOtherClick`.
+Tests: `core::tests::rust_menus` (the tray click test).
+Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
+`core/components.rs`, platform `tray.rs` (`FORK PATCH: #11`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
