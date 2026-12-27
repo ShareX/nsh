@@ -1856,7 +1856,7 @@ pub struct TrayClickEvent {
     /// (always on Linux).
     pub bounds: Option<Bounds<Points>>,
     /// Which click it was. [`Tray::on_click`] only sees
-    /// [`TrayClickKind::Primary`].
+    /// [`TrayClickKind::Primary`] and [`TrayClickKind::Keyboard`].
     // FORK PATCH: #11
     pub kind: TrayClickKind,
 }
@@ -1866,9 +1866,12 @@ pub struct TrayClickEvent {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TrayClickKind {
-    /// The primary button (on Windows, Enter or Space on the icon too).
+    /// The primary button.
     #[default]
     Primary,
+    /// Enter or Space on the focused icon, on Windows only: never part of a
+    /// double click.
+    Keyboard,
     /// The middle button. Reported on Windows, and on Linux where the panel
     /// sends `SecondaryActivate`.
     Middle,
@@ -2031,7 +2034,7 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         let handler: super::menus::TrayClickHandler = Rc::new(move |bounds, kind| {
             // FORK PATCH: #11
             let handler = match kind {
-                TrayClickKind::Primary => Some(&f),
+                TrayClickKind::Primary | TrayClickKind::Keyboard => Some(&f),
                 _ => other.as_ref(),
             };
             if let Some(f) = handler {

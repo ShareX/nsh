@@ -186,6 +186,7 @@ Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
 Before: only primary tray clicks reached `Tray::on_click`, with no way to tell
 which click it was.
 Now: `TrayClickEvent` has `kind` (`TrayClickKind::Primary`, `Middle`, `Double`)
+(plus `Keyboard` for Enter or Space on Windows, which goes to `on_click`)
 and `Tray::on_other_click` receives the middle and double clicks, so `on_click`
 behaves as before. The platform sends `"kind"` in the `EventKind::Menu` payload.
 Windows reports both (`WM_MBUTTONUP`, `WM_LBUTTONDBLCLK`; a double click still
