@@ -723,7 +723,9 @@ fn TrayAndShortcut() -> impl IntoElement {
             .title_placement(crate::desktop::TrayTitlePlacement::Left)
             .menu([MenuItem::new("Pause").on_select(move || log.set("pause".into()))])
             .on_menu_open(move || log.set("opening".into()))
-            .on_click(move |e| log.set(format!("click {}", e.bounds.is_some()))),
+            .on_click(move |e| log.set(format!("click {}", e.bounds.is_some())))
+            // FORK PATCH: #11
+            .on_other_click(move |e| log.set(format!("other {:?}", e.kind))),
     );
     let taken = crate::element::desktop::register_global_shortcut("ctrl+alt+p", move || {
         log.update(|l| l.push_str(" pressed"))
@@ -825,6 +827,18 @@ fn rust_tray_and_global_shortcuts_run_their_handlers() {
     ));
     let batch = c.commit().unwrap();
     assert!(texts_of(&batch).contains(&"click true".to_owned()));
+
+    // FORK PATCH: #11
+    for (kind, shown) in [("middle", "other Middle"), ("double", "other Double")] {
+        assert!(menu_event(
+            &mut c,
+            vec![
+                ("id", n(tray.click)),
+                ("kind", PayloadValue::Str(kind.into()))
+            ]
+        ));
+        assert!(texts_of(&c.commit().unwrap()).contains(&shown.to_owned()));
+    }
 }
 
 // FORK PATCH: #10
