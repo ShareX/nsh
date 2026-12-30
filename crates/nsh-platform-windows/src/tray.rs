@@ -16,7 +16,8 @@
 //!   the keyboard's) reports the app's `onClick` with the icon's frame
 //!   (`Shell_NotifyIconGetRect`, in points on the monitor with most of it),
 //!   else opens the menu; the menu opens at the icon, its items reported as
-//!   a context menu's are.
+//!   a context menu's are. With `onClick`, `WM_MBUTTONUP` and
+//!   `WM_LBUTTONDBLCLK` report a middle and a double click (FORK PATCH: #11).
 //! - Explorer forgets every icon when it restarts and broadcasts
 //!   `TaskbarCreated`: the icon is added again ([`taskbar_created`]).
 //! - The icon goes with the window that set it ([`destroyed`]).
@@ -50,7 +51,8 @@ use windows::{
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, GA_ROOT, GetAncestor, GetWindowTextW, HICON,
                 ICON_SMALL, ICONINFO, IDI_APPLICATION, LoadIconW, RegisterWindowMessageW,
-                SM_CXSMICON, SendMessageW, WM_CONTEXTMENU, WM_GETICON,
+                SM_CXSMICON, SendMessageW, WM_CONTEXTMENU, WM_GETICON, WM_LBUTTONDBLCLK,
+                WM_MBUTTONUP,
             },
         },
     },
@@ -322,8 +324,17 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
         y: i32::from((wparam.0 >> 16) as u16 as i16),
     };
     let primary = event == NIN_SELECT || event == NIN_KEYSELECT;
-    if primary && click != 0 {
+    // FORK PATCH: #11
+    let other = match event {
+        WM_MBUTTONUP => Some("middle"),
+        WM_LBUTTONDBLCLK => Some("double"),
+        _ => None,
+    };
+    if (primary || other.is_some()) && click != 0 {
         let mut payload = vec![("id", PayloadValue::Number(f64::from(click)))];
+        if let Some(kind) = other {
+            payload.push(("kind", PayloadValue::Str(kind.into())));
+        }
         if let Some(bounds) = icon_bounds(hwnd) {
             payload.push(("bounds", PayloadValue::Bounds(bounds)));
         }

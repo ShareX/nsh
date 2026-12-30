@@ -664,7 +664,7 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
         if let Some((token,)) = params.get::<(String,)>() {
             crate::window::give_activation_token(token);
         }
-    } else if method == "Activate" {
+    } else if method == "Activate" || method == "SecondaryActivate" {
         let activate_xy = params.get::<(i32, i32)>();
         let (surface, click) = TRAY.with(|t| {
             t.borrow()
@@ -678,11 +678,14 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             if let Some(bounds) = crate::x11::tray_click_bounds(activate_xy) {
                 payload.push(("bounds", PayloadValue::Bounds(bounds)));
             }
+            // FORK PATCH: #11 (panels send `SecondaryActivate` for a middle click)
+            if method == "SecondaryActivate" {
+                payload.push(("kind", PayloadValue::Str("middle".into())));
+            }
             surface.event(ROOT_ID, EventKind::Menu, EventPayload::Map(payload));
         }
     }
-    // `ContextMenu`: hosts open the menu themselves; `Scroll`,
-    // `SecondaryActivate`: nothing to do.
+    // `ContextMenu`: hosts open the menu themselves; `Scroll`: nothing to do.
     None
 }
 

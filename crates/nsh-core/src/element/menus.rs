@@ -74,7 +74,9 @@ pub(crate) struct AppMenu {
 }
 
 /// The tray click's handler, given the icon's frame on the screen.
-pub(crate) type TrayClickHandler = Rc<dyn Fn(Option<Bounds<Points>>)>;
+// FORK PATCH: #11
+pub(crate) type TrayClickHandler =
+    Rc<dyn Fn(Option<Bounds<Points>>, super::desktop::TrayClickKind)>;
 
 // FORK PATCH: #10
 /// The pending registration answer of a global shortcut.

@@ -1873,6 +1873,27 @@ pub struct TrayClickEvent {
     /// beside it. `None` when the system does not say where the icon is
     /// (Linux on Wayland).
     pub bounds: Option<Bounds<Points>>,
+    /// Which click it was. [`Tray::on_click`] only sees
+    /// [`TrayClickKind::Primary`].
+    // FORK PATCH: #11
+    pub kind: TrayClickKind,
+}
+
+/// Which click reached the tray's icon.
+// FORK PATCH: #11
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TrayClickKind {
+    /// The primary button (on Windows, Enter or Space on the icon too).
+    #[default]
+    Primary,
+    /// The middle button. Reported on Windows, and on Linux where the panel
+    /// sends `SecondaryActivate`.
+    Middle,
+    /// A double click of the primary button, on Windows only. Its two clicks
+    /// are reported as [`TrayClickKind::Primary`] too, one before and one
+    /// after.
+    Double,
 }
 
 /// The app's icon in the system tray, for [`set_tray`] (TS:
@@ -1887,6 +1908,7 @@ pub struct Tray {
     title_placement: TrayTitlePlacement,
     menu: Vec<MenuItem>,
     on_click: Option<TrayClick>,
+    on_other_click: Option<TrayClick>,
     on_menu_open: Option<MenuHandler>,
 }
 
@@ -1952,6 +1974,14 @@ impl Tray {
         self
     }
 
+    /// Runs on a middle or double click, where the platform reports them
+    /// ([`TrayClickKind`]). It needs [`Tray::on_click`] too.
+    // FORK PATCH: #11
+    pub fn on_other_click(mut self, f: impl Fn(&TrayClickEvent) + 'static) -> Self {
+        self.on_other_click = Some(Rc::new(f));
+        self
+    }
+
     /// Runs before the tray menu opens. Call [`set_tray`] here to update
     /// the menu for this opening. The platform does not await async work.
     pub fn on_menu_open(mut self, f: impl Fn() + 'static) -> Self {
@@ -2013,10 +2043,19 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         handlers.push((id, Rc::new(move || owner.run(|| f()))));
         id
     });
+    let other = tray.on_other_click; // FORK PATCH: #11
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
-        let handler: super::menus::TrayClickHandler =
-            Rc::new(move |bounds| owner.run(|| f(&TrayClickEvent { bounds })));
+        let handler: super::menus::TrayClickHandler = Rc::new(move |bounds, kind| {
+            // FORK PATCH: #11
+            let handler = match kind {
+                TrayClickKind::Primary => Some(&f),
+                _ => other.as_ref(),
+            };
+            if let Some(f) = handler {
+                owner.run(|| f(&TrayClickEvent { bounds, kind }));
+            }
+        });
         (id, handler)
     });
     let command = desktop::Tray {

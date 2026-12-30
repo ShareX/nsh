@@ -11038,7 +11038,20 @@ impl<M: TextEngine> Core<M> {
                         }),
                         _ => None,
                     };
-                    let result = caught(|| click(bounds));
+                    // FORK PATCH: #11
+                    let kind = match payload {
+                        EventPayload::Map(entries) => entries.iter().find_map(|(k, v)| match v {
+                            crate::PayloadValue::Str(s) if *k == "kind" => Some(s.as_str()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let kind = match kind {
+                        Some("middle") => crate::element::desktop::TrayClickKind::Middle,
+                        Some("double") => crate::element::desktop::TrayClickKind::Double,
+                        _ => Default::default(),
+                    };
+                    let result = caught(|| click(bounds, kind));
                     self.apply_actions();
                     if let Err(message) = result {
                         log::error!(target: "js", "the tray's click failed: {message}");
