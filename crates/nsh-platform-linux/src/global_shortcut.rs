@@ -577,6 +577,26 @@ mod tests {
         assert_eq!(trigger(&bare).as_deref(), Some("Print"));
     }
 
+    // FORK PATCH: #9
+    #[test]
+    fn pause_and_scroll_lock_have_triggers_the_portal_binds() {
+        let pause = Shortcut::parse("ctrl+shift+pause", false).unwrap();
+        assert_eq!(trigger(&pause).as_deref(), Some("CTRL+SHIFT+Pause"));
+        assert_eq!(portal_id(&pause), "ctrl+shift+pause");
+        assert_eq!(
+            trigger(&Shortcut::key(Key::Pause)).as_deref(),
+            Some("Pause")
+        );
+
+        let scroll = Shortcut::parse("ctrl+alt+scrolllock", false).unwrap();
+        assert_eq!(trigger(&scroll).as_deref(), Some("CTRL+ALT+Scroll_Lock"));
+        assert_eq!(portal_id(&scroll), "ctrl+alt+scrolllock");
+        assert_eq!(
+            trigger(&Shortcut::key(Key::ScrollLock)).as_deref(),
+            Some("Scroll_Lock")
+        );
+    }
+
     #[test]
     fn two_surfaces_keep_independent_shortcut_ids() {
         crate::gtk_test::run(|| {
