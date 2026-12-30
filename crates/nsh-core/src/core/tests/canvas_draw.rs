@@ -232,7 +232,10 @@ fn a_drawing_whose_images_are_granted_as_written_is_kept_as_it_is() {
     }));
     c.set_base_url(Some("https://app.example/index.html".into()));
     let draw = |uri: &str| CanvasOp::DrawImage {
-        image: crate::canvas::CanvasImage { uri: uri.into() },
+        image: crate::canvas::CanvasImage {
+            uri: uri.into(),
+            data: None,
+        },
         source: None,
         dest: [crate::canvas::Num::Const(0.0); 4],
     };

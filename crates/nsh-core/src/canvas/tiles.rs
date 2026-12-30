@@ -932,6 +932,7 @@ mod tests {
         ops.push(CanvasOp::DrawImage {
             image: crate::canvas::CanvasImage {
                 uri: "sheet.png".into(),
+                data: None,
             },
             source: None,
             dest: [c(5000.0), c(5000.0), c(f32::NAN), c(f32::NAN)],

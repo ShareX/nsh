@@ -58,6 +58,8 @@ pub(crate) mod keys;
 pub(crate) mod menus;
 pub(crate) mod module;
 mod once;
+// FORK PATCH: #4
+mod painter_image;
 pub mod palette;
 mod prop;
 pub(crate) mod quit;

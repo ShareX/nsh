@@ -3768,7 +3768,7 @@ mod tests {
             let nan = c(f32::NAN);
             let drawing = Drawing {
                 ops: vec![CanvasOp::DrawImage {
-                    image: nsh_core::canvas::CanvasImage { uri: uri.into() },
+                    image: nsh_core::canvas::CanvasImage { uri: uri.into(), data: None },
                     source: None,
                     dest: [c(0.0), c(0.0), nan, nan],
                 }],

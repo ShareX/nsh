@@ -1128,6 +1128,7 @@ mod tests {
         let ops = vec![CanvasOp::DrawImage {
             image: crate::canvas::CanvasImage {
                 uri: "a.png".into(),
+                data: None,
             },
             source: None,
             dest: [S0, c(0.0), c(f32::NAN), c(f32::NAN)],

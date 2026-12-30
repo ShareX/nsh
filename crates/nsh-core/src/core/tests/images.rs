@@ -987,7 +987,10 @@ fn canvas_images_and_image_info_load_the_url_the_check_granted() {
     }));
     c.set_base_url(Some("https://app.example/index.html".into()));
     let draw = |uri: &str| crate::canvas::CanvasOp::DrawImage {
-        image: crate::canvas::CanvasImage { uri: uri.into() },
+        image: crate::canvas::CanvasImage {
+            uri: uri.into(),
+            data: None,
+        },
         source: None,
         dest: [crate::canvas::Num::Const(0.0); 4],
     };
