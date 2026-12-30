@@ -1687,7 +1687,10 @@ fn apply(
     if let Some(frame) = diff.frame {
         window.set_decorated(frame != WindowFrameStyle::None);
     }
-    if let Some(resizable) = diff.resizable {
+    if let Some(resizable) = diff.resizable
+        && !crate::layer::is_cover(window)
+    // FORK PATCH: #1: the compositor sizes a cover
+    {
         window.set_resizable(resizable);
     }
     if diff.min_size.is_some() || diff.resizable.is_some() {
@@ -1756,7 +1759,8 @@ fn fixed_request(
     width: Option<Side>,
     height: Option<Side>,
 ) {
-    if a.resizable != Some(false) {
+    // FORK PATCH: #1: the compositor sizes a layer-shell cover.
+    if a.resizable != Some(false) || crate::layer::is_cover(window) {
         return;
     }
     let (min, own, inner) = (min_size(a), window.size_request(), content.size_request());
