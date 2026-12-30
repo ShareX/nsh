@@ -325,14 +325,15 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
     };
     let primary = event == NIN_SELECT || event == NIN_KEYSELECT;
     // FORK PATCH: #11
-    let other = match event {
+    let kind = match event {
+        NIN_KEYSELECT => Some("key"),
         WM_MBUTTONUP => Some("middle"),
         WM_LBUTTONDBLCLK => Some("double"),
         _ => None,
     };
-    if (primary || other.is_some()) && click != 0 {
+    if (primary || kind.is_some()) && click != 0 {
         let mut payload = vec![("id", PayloadValue::Number(f64::from(click)))];
-        if let Some(kind) = other {
+        if let Some(kind) = kind {
             payload.push(("kind", PayloadValue::Str(kind.into())));
         }
         if let Some(bounds) = icon_bounds(hwnd) {

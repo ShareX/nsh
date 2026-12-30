@@ -867,7 +867,12 @@ fn rust_tray_and_global_shortcuts_run_their_handlers() {
     let batch = c.commit().unwrap();
     assert!(texts_of(&batch).contains(&"click true".to_owned()));
 
-    // FORK PATCH: #11
+    // FORK PATCH: #11 (the keyboard is a primary click for `on_click`)
+    assert!(menu_event(
+        &mut c,
+        vec![("id", n(tray.click)), ("kind", PayloadValue::Str("key".into()))]
+    ));
+    assert!(texts_of(&c.commit().unwrap()).contains(&"click false".to_owned()));
     for (kind, shown) in [("middle", "other Middle"), ("double", "other Double")] {
         assert!(menu_event(
             &mut c,

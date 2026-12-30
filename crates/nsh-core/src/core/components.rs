@@ -11049,6 +11049,7 @@ impl<M: TextEngine> Core<M> {
                     let kind = match kind {
                         Some("middle") => crate::element::desktop::TrayClickKind::Middle,
                         Some("double") => crate::element::desktop::TrayClickKind::Double,
+                        Some("key") => crate::element::desktop::TrayClickKind::Keyboard,
                         _ => Default::default(),
                     };
                     let result = caught(|| click(bounds, kind));
