@@ -18,7 +18,8 @@
 //! - **What GTK 4 has no API for**: on X11, positions (`defaultPosition`,
 //!   `center`, the origin of `setBounds`), levels, taskbar and workspace hints
 //!   go through [`crate::x11`] (`dlopen("libX11.so.6")`, no linked X11
-//!   libraries). On Wayland those remain no-ops. A largest size, an aspect
+//!   libraries). On Wayland those remain no-ops (FORK PATCH: #1: except a
+//!   full-screen window at `aboveDock`, a layer surface, see `layer`). A largest size, an aspect
 //!   ratio, focusability, backdrops, a window's own color scheme, content
 //!   protection, documents and tab groups are left as they are on both.
 //!   Progress and attention go to the app's launcher entry (the Unity
@@ -1009,9 +1010,20 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         .map(|p| kept_mode(p.mode, maximized_is_meaningless()))
         .or(options.default_mode)
         .unwrap_or_default();
+    // FORK PATCH: #1. Full screen above the dock covers panels as a layer surface.
+    let covers = crate::layer::wants(&options.attributes, mode) && crate::layer::supported();
+    if covers {
+        let target = options.display.and_then(monitor);
+        crate::layer::cover(
+            &window,
+            target.as_ref(),
+            crate::layer::takes_keyboard(&options.attributes),
+        );
+    }
     match mode {
         WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
+        WindowMode::FullScreen if covers => {}
         WindowMode::FullScreen => match options.display.and_then(monitor) {
             Some(monitor) => window.fullscreen_on_monitor(&monitor),
             None => window.fullscreen(),

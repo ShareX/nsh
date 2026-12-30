@@ -40,6 +40,7 @@ mod input;
 mod key_focus;
 mod keyboard;
 mod keymap;
+mod layer; // FORK PATCH: #1
 mod links;
 mod login_item;
 mod media_session;
