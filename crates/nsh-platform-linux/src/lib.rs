@@ -35,6 +35,7 @@ mod global_shortcut;
 mod gpu;
 #[cfg(test)]
 mod gtk_test;
+mod hyprland_focus; // FORK PATCH: #7
 mod hyprland_global; // FORK PATCH: #3
 mod image;
 mod input;
