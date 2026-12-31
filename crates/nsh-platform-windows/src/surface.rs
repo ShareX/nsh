@@ -1081,6 +1081,8 @@ impl Surface {
             if let Some(displays) = displays {
                 control.set_displays(displays);
             }
+            // FORK PATCH: #12. The notification area is always there.
+            control.set_tray_status(nsh_core::desktop::TrayStatus::Available);
             for url in launch {
                 crate::linking::dispatch(control, url);
             }

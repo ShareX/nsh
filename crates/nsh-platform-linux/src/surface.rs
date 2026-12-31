@@ -257,6 +257,8 @@ pub(crate) struct Surface {
     /// What the main window keeps: its attributes, its state's
     /// bookkeeping ([`crate::window`]).
     pub(crate) main_window: RefCell<crate::window::MainWindow>,
+    /// Follows whether the desktop has a tray while the app runs.
+    pub(crate) tray_watch: RefCell<Option<crate::tray::StatusWatch>>, // FORK PATCH: #12
     /// The surface is [`crate::run_app`]'s: the standalone app's, filling a
     /// window of its own, not one embedded in another app's.
     pub(crate) standalone: Cell<bool>,
@@ -449,6 +451,7 @@ impl Surface {
             nav: RefCell::default(),
             windows: RefCell::default(),
             main_window: RefCell::default(),
+            tray_watch: RefCell::default(),
             standalone: Cell::new(false),
             popups: Default::default(),
             reader_focus: RefCell::default(),
@@ -703,6 +706,7 @@ impl Surface {
                 *self.control.borrow_mut() = Some(engine.control());
                 *self.engine.borrow_mut() = Some(engine);
                 crate::window::watch_displays(self);
+                *self.tray_watch.borrow_mut() = Some(crate::tray::watch_status(self)); // FORK PATCH: #12
                 // Makes the widgets of the first frame while the engine
                 // builds it.
                 crate::view::warm_spares();
@@ -715,6 +719,7 @@ impl Surface {
     pub(crate) fn stop(&self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        self.tray_watch.borrow_mut().take(); // FORK PATCH: #12
         crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();

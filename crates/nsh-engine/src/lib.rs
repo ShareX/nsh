@@ -2248,6 +2248,8 @@ enum Message {
     ShaderFirstFrame(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
+    /// Whether the desktop has a tray. FORK PATCH: #12
+    TrayStatus(nsh_core::desktop::TrayStatus),
     RootSize(NodeId, Size<Points>, EdgeInsets),
     /// Where the root view's anchored overlays may go
     /// ([`EngineControl::set_overlay_area`]).
@@ -2629,6 +2631,13 @@ impl EngineControl {
     /// renders, then whenever they change).
     pub fn set_displays(&self, displays: Vec<nsh_core::desktop::Display>) {
         let _ = self.tx.send(Message::Displays(displays.into()));
+    }
+
+    /// Reports whether the desktop has a tray (desktops: once known, then
+    /// whenever it changes).
+    // FORK PATCH: #12
+    pub fn set_tray_status(&self, status: nsh_core::desktop::TrayStatus) {
+        let _ = self.tx.send(Message::TrayStatus(status));
     }
 
     /// The platform presents root `id` (a modal, a window of the app's
@@ -3878,6 +3887,8 @@ impl<M: TextEngine + 'static> Driver<M> {
                     core.set_displays(list.clone());
                     displays = list;
                 }
+                // FORK PATCH: #12
+                Message::TrayStatus(status) => core.set_tray_status(status),
                 Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload, _) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
                     early_events_handled += 1;
@@ -6991,6 +7002,8 @@ fn handle<M: TextEngine>(
                 apply_environment(script, state, env);
             }
         }
+        // FORK PATCH: #12
+        Message::TrayStatus(status) => state.core.set_tray_status(status),
         Message::Displays(displays) => {
             state.core.set_displays(displays.clone());
             if let Some(script) = script {

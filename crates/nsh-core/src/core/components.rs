@@ -2491,6 +2491,14 @@ impl<M: TextEngine> Core<M> {
         self.components.runtime.set_displays(displays);
     }
 
+    /// The tray status components read
+    /// ([`crate::element::desktop::tray_status`]), as the platform reports
+    /// it.
+    // FORK PATCH: #12
+    pub fn set_tray_status(&mut self, status: crate::desktop::TrayStatus) {
+        self.components.runtime.set_tray_status(status);
+    }
+
     /// The environment components read is now `environment`.
     pub(super) fn apply_environment(&mut self, environment: Environment) {
         let _entered = self.components.runtime.enter();

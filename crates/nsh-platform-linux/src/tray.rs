@@ -34,12 +34,17 @@
 //!   learn the item is gone. The app still needs
 //!   `--talk-name=org.kde.StatusNotifierWatcher` to reach the watcher.
 
-use std::{cell::RefCell, rc::Weak, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Duration,
+};
 
 use gtk4::{gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    desktop::{MenuItem, MenuRole, Tray},
+    desktop::{MenuItem, MenuRole, Tray, TrayStatus},
 };
 
 use crate::surface::Surface;
@@ -191,6 +196,116 @@ struct Shown {
 thread_local! {
     static TRAY: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// --- Whether there is a tray (FORK PATCH: #12) -------------------------------------------
+
+/// How long after start a missing watcher is still taken for a slow one.
+const STARTUP_GRACE: Duration = Duration::from_secs(10);
+/// How long a watcher that went away may take to come back (a panel
+/// restarting) before the tray counts as gone.
+const RESTART_GRACE: Duration = Duration::from_secs(5);
+
+/// Turns the watcher appearing and vanishing into [`TrayStatus`] reports: an
+/// appearance counts at once, an absence only once it has lasted.
+struct Presence {
+    status: Cell<TrayStatus>,
+    /// Runs while the watcher is missing and that is not yet reported.
+    timer: RefCell<Option<glib::SourceId>>,
+    startup: Duration,
+    restart: Duration,
+    report: Box<dyn Fn(TrayStatus)>,
+}
+
+impl Presence {
+    fn new(startup: Duration, restart: Duration, report: Box<dyn Fn(TrayStatus)>) -> Rc<Self> {
+        Rc::new(Self {
+            status: Cell::new(TrayStatus::Unknown),
+            timer: RefCell::default(),
+            startup,
+            restart,
+            report,
+        })
+    }
+
+    fn appeared(&self) {
+        self.cancel();
+        self.set(TrayStatus::Available);
+    }
+
+    fn vanished(self: &Rc<Self>) {
+        let wait = match self.status.get() {
+            TrayStatus::Available => self.restart,
+            TrayStatus::Unavailable => return,
+            _ => self.startup,
+        };
+        if self.timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(wait, move || {
+            if let Some(presence) = weak.upgrade() {
+                // The source removes itself as it runs.
+                presence.timer.borrow_mut().take();
+                presence.set(TrayStatus::Unavailable);
+            }
+        });
+        *self.timer.borrow_mut() = Some(timer);
+    }
+
+    fn set(&self, status: TrayStatus) {
+        if self.status.replace(status) != status {
+            (self.report)(status);
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(timer) = self.timer.borrow_mut().take() {
+            timer.remove();
+        }
+    }
+}
+
+/// Watches for the tray's watcher until dropped.
+pub(crate) struct StatusWatch {
+    unwatch: Option<Box<dyn FnOnce()>>,
+    presence: Rc<Presence>,
+}
+
+impl Drop for StatusWatch {
+    fn drop(&mut self) {
+        if let Some(unwatch) = self.unwatch.take() {
+            unwatch();
+        }
+        self.presence.cancel();
+    }
+}
+
+/// Reports to the app whether the session has a tray, from now on. It does
+/// not wait for the bus, and without one the watcher counts as missing.
+pub(crate) fn watch_status(surface: &Rc<Surface>) -> StatusWatch {
+    let weak = Rc::downgrade(surface);
+    let presence = Presence::new(
+        STARTUP_GRACE,
+        RESTART_GRACE,
+        Box::new(move |status| {
+            if let Some(surface) = weak.upgrade() {
+                surface.control(|c| c.set_tray_status(status));
+            }
+        }),
+    );
+    let (appeared, vanished) = (Rc::clone(&presence), Rc::clone(&presence));
+    let watcher = gio::bus_watch_name(
+        gio::BusType::Session,
+        WATCHER,
+        gio::BusNameWatcherFlags::NONE,
+        move |_, _, _| appeared.appeared(),
+        move |_, _| vanished.vanished(),
+    );
+    StatusWatch {
+        unwatch: Some(Box::new(move || gio::bus_unwatch_name(watcher))),
+        presence,
+    }
 }
 
 /// Shows, changes or removes (`None`) the app's tray icon.
@@ -969,6 +1084,56 @@ mod tests {
             menu_call("AboutToShowGroup", &(vec![2i32],).to_variant()),
             Some((Vec::<i32>::new(), Vec::<i32>::new()).to_variant())
         );
+    }
+
+    // FORK PATCH: #12
+    #[test]
+    fn a_missing_watcher_counts_only_once_it_has_lasted() {
+        crate::gtk_test::run(|| {
+            let reports = Rc::new(RefCell::new(Vec::new()));
+            let heard = Rc::clone(&reports);
+            let presence = Presence::new(
+                Duration::from_millis(100),
+                Duration::from_millis(40),
+                Box::new(move |status| heard.borrow_mut().push(status)),
+            );
+            let pass = |millis| {
+                let done = Rc::new(Cell::new(false));
+                let fired = Rc::clone(&done);
+                glib::timeout_add_local_once(Duration::from_millis(millis), move || {
+                    fired.set(true)
+                });
+                while !done.get() {
+                    glib::MainContext::default().iteration(true);
+                }
+            };
+            // No watcher at start: nothing is said until the longer wait is over.
+            presence.vanished();
+            pass(60);
+            assert!(reports.borrow().is_empty());
+            pass(80);
+            assert_eq!(*reports.borrow(), [TrayStatus::Unavailable]);
+            // A late one counts at once, and one that is back in time was never gone.
+            presence.appeared();
+            presence.vanished();
+            presence.appeared();
+            pass(80);
+            assert_eq!(
+                *reports.borrow(),
+                [TrayStatus::Unavailable, TrayStatus::Available]
+            );
+            // One that stays away is gone after the shorter wait.
+            presence.vanished();
+            pass(80);
+            assert_eq!(
+                *reports.borrow(),
+                [
+                    TrayStatus::Unavailable,
+                    TrayStatus::Available,
+                    TrayStatus::Unavailable
+                ]
+            );
+        });
     }
 
     #[test]

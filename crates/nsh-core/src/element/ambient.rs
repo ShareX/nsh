@@ -64,6 +64,8 @@ pub(crate) struct Ambient {
     updater: Option<std::sync::Arc<dyn crate::runtime::UpdaterHost>>,
     /// The displays (desktops), as the platform reports them.
     displays: Option<Signal<Arc<[crate::desktop::Display]>>>,
+    /// Whether there is a tray, as the platform reports it.
+    tray_status: Option<Signal<crate::desktop::TrayStatus>>, // FORK PATCH: #12
     /// Whether the performance monitor measures, as the platform reports
     /// it.
     perf_monitor: Option<Signal<bool>>,
@@ -250,6 +252,16 @@ impl super::Runtime {
         let signal = displays_signal();
         if signal.with_untracked(|d| **d != *displays) {
             signal.set(displays);
+        }
+    }
+
+    /// The tray's status now: what read it runs again.
+    // FORK PATCH: #12
+    pub(crate) fn set_tray_status(&self, status: crate::desktop::TrayStatus) {
+        let _entered = self.enter();
+        let signal = tray_status_signal();
+        if signal.get_untracked() != status {
+            signal.set(status);
         }
     }
 
@@ -2556,6 +2568,20 @@ pub(crate) fn window_state() -> Option<crate::desktop::WindowState> {
 
 pub(crate) fn displays() -> Vec<crate::desktop::Display> {
     displays_signal().with(|d| d.to_vec())
+}
+
+// FORK PATCH: #12
+pub(crate) fn tray_status() -> crate::desktop::TrayStatus {
+    tray_status_signal().get()
+}
+
+fn tray_status_signal() -> Signal<crate::desktop::TrayStatus> {
+    if let Some(signal) = with_data(|d| d.ambient.tray_status) {
+        return signal;
+    }
+    let signal = Owner::detached().run(|| super::signal(Default::default()));
+    with_data(|d| d.ambient.tray_status = Some(signal));
+    signal
 }
 
 /// The displays' signal, made empty on first use (whatever reads it before

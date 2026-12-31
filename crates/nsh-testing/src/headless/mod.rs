@@ -1323,6 +1323,15 @@ impl Headless {
         self.done()
     }
 
+    /// The step `setTrayStatus`: the desktop's tray is now `status`, as a
+    /// platform reports it.
+    // FORK PATCH: #12
+    pub fn set_tray_status(&mut self, status: nsh_core::desktop::TrayStatus) -> Result<(), String> {
+        self.step(format!("setTrayStatus({status:?})"));
+        self.engine.control().set_tray_status(status);
+        self.done()
+    }
+
     /// The engine: [`Engine::control`] sends it input.
     pub fn engine(&self) -> &Engine {
         &self.engine
