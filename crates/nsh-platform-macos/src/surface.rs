@@ -830,6 +830,8 @@ impl Surface {
                 control.set_tokens(tokens);
             }
             control.set_displays(displays);
+            // FORK PATCH: #12. The menu bar is always there.
+            control.set_tray_status(nsh_core::desktop::TrayStatus::Available);
             for url in links {
                 control.dispatch_event(
                     nsh_core::ROOT_ID,

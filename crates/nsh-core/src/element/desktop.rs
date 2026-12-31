@@ -100,6 +100,16 @@ pub fn window_state() -> Option<WindowState> {
     current_window().state()
 }
 
+/// Whether the desktop has a tray. Reading subscribes: a panel starting,
+/// stopping or restarting changes it. Windows and macOS report
+/// [`TrayStatus::Available`]. On Linux it stays [`TrayStatus::Unknown`]
+/// until a tray is seen or has been missing for a few seconds, and a tray
+/// that goes away is reported only after it stays away as long. Rust only.
+// FORK PATCH: #12
+pub fn tray_status() -> crate::desktop::TrayStatus {
+    super::ambient::tray_status()
+}
+
 /// The displays (TS: `displays()`): their bounds and the parts of them
 /// windows use, in screen coordinates. Reading subscribes: plugging in a
 /// display, unplugging one or arranging them again changes them. Empty

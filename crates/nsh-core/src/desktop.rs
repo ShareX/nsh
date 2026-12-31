@@ -1492,6 +1492,21 @@ pub enum TrayTitlePlacement {
     Left,
 }
 
+/// Whether the desktop has a tray to show the app's icon in
+/// ([`crate::element::desktop::tray_status`]).
+// FORK PATCH: #12
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TrayStatus {
+    /// Not known yet: just after start, and off desktops.
+    #[default]
+    Unknown,
+    /// An icon set with [`DesktopCommand::SetTray`] has somewhere to show.
+    Available,
+    /// Nothing hosts tray icons. It can become available again.
+    Unavailable,
+}
+
 /// The app's icon in the system tray ([`DesktopCommand::SetTray`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
