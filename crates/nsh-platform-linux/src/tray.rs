@@ -34,12 +34,17 @@
 //!   learn the item is gone. The app still needs
 //!   `--talk-name=org.kde.StatusNotifierWatcher` to reach the watcher.
 
-use std::{cell::RefCell, rc::Weak, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Duration,
+};
 
 use gtk4::{gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    desktop::{MenuItem, MenuRole, Tray},
+    desktop::{MenuItem, MenuRole, Tray, TrayStatus},
 };
 
 use crate::surface::Surface;
@@ -191,6 +196,144 @@ struct Shown {
 thread_local! {
     static TRAY: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// --- Whether there is a tray (FORK PATCH: #12) -------------------------------------------
+
+/// How long after start a missing watcher is still taken for a slow one.
+const STARTUP_GRACE: Duration = Duration::from_secs(10);
+/// How long a watcher that went away may take to come back (a panel
+/// restarting) before the tray counts as gone.
+const RESTART_GRACE: Duration = Duration::from_secs(5);
+
+/// Turns the watcher appearing and vanishing into [`TrayStatus`] reports: an
+/// appearance counts at once, an absence only once it has lasted.
+struct Presence {
+    status: Cell<TrayStatus>,
+    /// Runs while the watcher is missing and that is not yet reported.
+    timer: RefCell<Option<glib::SourceId>>,
+    startup: Duration,
+    restart: Duration,
+    report: Box<dyn Fn(TrayStatus)>,
+}
+
+impl Presence {
+    fn new(startup: Duration, restart: Duration, report: Box<dyn Fn(TrayStatus)>) -> Rc<Self> {
+        Rc::new(Self {
+            status: Cell::new(TrayStatus::Unknown),
+            timer: RefCell::default(),
+            startup,
+            restart,
+            report,
+        })
+    }
+
+    fn appeared(&self) {
+        self.cancel();
+        self.set(TrayStatus::Available);
+    }
+
+    fn vanished(self: &Rc<Self>) {
+        let wait = match self.status.get() {
+            TrayStatus::Available => self.restart,
+            TrayStatus::Unavailable => return,
+            _ => self.startup,
+        };
+        if self.timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(wait, move || {
+            if let Some(presence) = weak.upgrade() {
+                // The source removes itself as it runs.
+                presence.timer.borrow_mut().take();
+                presence.set(TrayStatus::Unavailable);
+            }
+        });
+        *self.timer.borrow_mut() = Some(timer);
+    }
+
+    fn set(&self, status: TrayStatus) {
+        if self.status.replace(status) != status {
+            (self.report)(status);
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(timer) = self.timer.borrow_mut().take() {
+            timer.remove();
+        }
+    }
+}
+
+/// Watches for the tray's watcher until dropped.
+pub(crate) struct StatusWatch {
+    /// The bus answers later and holds this weakly: a late answer after the
+    /// drop starts nothing.
+    _watching: Rc<Watching>,
+}
+
+struct Watching {
+    unwatch: RefCell<Option<Box<dyn FnOnce()>>>,
+    presence: Rc<Presence>,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Some(unwatch) = self.unwatch.take() {
+            unwatch();
+        }
+        self.presence.cancel();
+    }
+}
+
+pub(crate) fn watch_status(surface: &Rc<Surface>) -> StatusWatch {
+    let weak = Rc::downgrade(surface);
+    watch(Presence::new(
+        STARTUP_GRACE,
+        RESTART_GRACE,
+        Box::new(move |status| {
+            if let Some(surface) = weak.upgrade() {
+                surface.control(|c| c.set_tray_status(status));
+            }
+        }),
+    ))
+}
+
+/// The connection is got first: with no session bus, `gio::bus_watch_name`
+/// calls its vanished handler without one, which the binding unwraps.
+fn watch(presence: Rc<Presence>) -> StatusWatch {
+    let watching = Rc::new(Watching {
+        unwatch: RefCell::default(),
+        presence,
+    });
+    let weak = Rc::downgrade(&watching);
+    gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, move |bus| {
+        let Some(watching) = weak.upgrade() else {
+            return;
+        };
+        let bus = match bus {
+            Ok(bus) => bus,
+            Err(e) => {
+                log::warn!("nsh: no session bus to watch for a tray: {e}");
+                watching.presence.vanished();
+                return;
+            }
+        };
+        let appeared = Rc::clone(&watching.presence);
+        let vanished = Rc::clone(&watching.presence);
+        let watcher = gio::bus_watch_name_on_connection(
+            &bus,
+            WATCHER,
+            gio::BusNameWatcherFlags::NONE,
+            move |_, _, _| appeared.appeared(),
+            move |_, _| vanished.vanished(),
+        );
+        *watching.unwatch.borrow_mut() = Some(Box::new(move || gio::bus_unwatch_name(watcher)));
+    });
+    StatusWatch {
+        _watching: watching,
+    }
 }
 
 /// Shows, changes or removes (`None`) the app's tray icon.
@@ -969,6 +1112,105 @@ mod tests {
             menu_call("AboutToShowGroup", &(vec![2i32],).to_variant()),
             Some((Vec::<i32>::new(), Vec::<i32>::new()).to_variant())
         );
+    }
+
+    // FORK PATCH: #12
+    #[test]
+    fn a_missing_watcher_counts_only_once_it_has_lasted() {
+        crate::gtk_test::run(|| {
+            let reports = Rc::new(RefCell::new(Vec::new()));
+            let heard = Rc::clone(&reports);
+            let presence = Presence::new(
+                Duration::from_millis(100),
+                Duration::from_millis(40),
+                Box::new(move |status| heard.borrow_mut().push(status)),
+            );
+            // No watcher at start: nothing is said until the longer wait is over.
+            presence.vanished();
+            pass(60);
+            assert!(reports.borrow().is_empty());
+            pass(80);
+            assert_eq!(*reports.borrow(), [TrayStatus::Unavailable]);
+            // A late one counts at once, and one that is back in time was never gone.
+            presence.appeared();
+            presence.vanished();
+            presence.appeared();
+            pass(80);
+            assert_eq!(
+                *reports.borrow(),
+                [TrayStatus::Unavailable, TrayStatus::Available]
+            );
+            // One that stays away is gone after the shorter wait.
+            presence.vanished();
+            pass(80);
+            assert_eq!(
+                *reports.borrow(),
+                [
+                    TrayStatus::Unavailable,
+                    TrayStatus::Available,
+                    TrayStatus::Unavailable
+                ]
+            );
+        });
+    }
+
+    // FORK PATCH: #12
+    /// A process of its own, so the bad bus address reaches no other test.
+    #[test]
+    fn no_session_bus_counts_as_no_tray() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tray::tests::watching_with_no_session_bus",
+                "--ignored",
+            ])
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/nsh-no-bus",
+            )
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && out.contains("1 passed"),
+            "{out}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    // FORK PATCH: #12
+    #[test]
+    #[ignore = "run by no_session_bus_counts_as_no_tray"]
+    fn watching_with_no_session_bus() {
+        crate::gtk_test::run(|| {
+            let reports = Rc::new(RefCell::new(Vec::new()));
+            let start = |reports: &Rc<RefCell<Vec<TrayStatus>>>| {
+                let heard = Rc::clone(reports);
+                watch(Presence::new(
+                    Duration::from_millis(40),
+                    Duration::from_millis(40),
+                    Box::new(move |status| heard.borrow_mut().push(status)),
+                ))
+            };
+            // Dropped before the bus answers: nothing starts.
+            drop(start(&reports));
+            pass(200);
+            assert!(reports.borrow().is_empty());
+            let watch = start(&reports);
+            pass(200);
+            assert_eq!(*reports.borrow(), [TrayStatus::Unavailable]);
+            drop(watch);
+        });
+    }
+
+    /// Runs the main loop for `millis`.
+    fn pass(millis: u64) {
+        let done = Rc::new(Cell::new(false));
+        let fired = Rc::clone(&done);
+        glib::timeout_add_local_once(Duration::from_millis(millis), move || fired.set(true));
+        while !done.get() {
+            glib::MainContext::default().iteration(true);
+        }
     }
 
     #[test]
