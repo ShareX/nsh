@@ -17,8 +17,9 @@ Check this list against the branch: `git log --no-merges v0.11.0..HEAD`.
 | 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 2dedb2e6c | not proposed yet |
 | 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | 9343226cf | not proposed yet |
 | 11 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | `TrayClickEvent` did not say which click it was, and only primary clicks were reported, so an app's middle and double click actions could not run. | ShareX-Canary#2103 | 2288b6640 | not proposed yet |
+| 12 | `nsh-core`, `nsh-engine`, `nsh-testing`, `nsh-platform-linux`, `nsh-platform-windows`, `nsh-platform-macos` | An app could not tell whether the desktop has a tray, so on one without it a hidden app had no icon and no window. | ShareX-Canary tray status | 1ed50fb2b | not proposed: a feature, proposing it needs Mike's yes |
 
-Version suffix: `0.11.0+sharex.3`.
+Version suffix: `0.11.0+sharex.4`.
 
 ## Details
 
@@ -196,6 +197,23 @@ Rust only: the TS `Tray` has no `onOtherClick`.
 Tests: `core::tests::rust_menus` (the tray click test).
 Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
 `core/components.rs`, platform `tray.rs` (`FORK PATCH: #11`).
+
+### 12. Tray status
+
+Before: `set_tray` shows nothing where no panel hosts tray icons (stock GNOME), and
+the app was told nothing. The Linux watch for `org.kde.StatusNotifierWatcher`
+existed only while a tray was set, and ignored the watcher going away.
+Now: `element::desktop::tray_status()` (Rust only) reads `TrayStatus::Unknown`,
+`Available` or `Unavailable`. Windows and macOS report `Available`. Linux watches
+the watcher from engine start: it counts as soon as it appears, and as missing
+after 10 s from start, or 5 s after it goes away (a panel restarting), also where
+there is no session bus. `nsh_testing::Headless::set_tray_status` sets it in tests.
+Known limit: a watcher whose panel draws no icons still counts as `Available`.
+The GPUI, mobile and web hosts stay `Unknown`.
+Tests: `tray::tests::a_missing_watcher_counts_only_once_it_has_lasted`,
+`nsh-testing/tests/tray_status.rs`. Windows and macOS edits are not compiled on Linux.
+Watch on upgrade: `element/ambient.rs`, `element/desktop.rs`, `nsh-engine` messages,
+platform `surface.rs`, Linux `tray.rs` (`FORK PATCH: #12`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
