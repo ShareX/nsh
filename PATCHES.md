@@ -211,6 +211,7 @@ there is no session bus. `nsh_testing::Headless::set_tray_status` sets it in tes
 Known limit: a watcher whose panel draws no icons still counts as `Available`.
 The GPUI, mobile and web hosts stay `Unknown`.
 Tests: `tray::tests::a_missing_watcher_counts_only_once_it_has_lasted`,
+`tray::tests::no_session_bus_counts_as_no_tray`,
 `nsh-testing/tests/tray_status.rs`. Windows and macOS edits are not compiled on Linux.
 Watch on upgrade: `element/ambient.rs`, `element/desktop.rs`, `nsh-engine` messages,
 platform `surface.rs`, Linux `tray.rs` (`FORK PATCH: #12`).
