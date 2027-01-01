@@ -135,10 +135,7 @@ fn present(window: &gtk::Window) {
     present_with(window, token);
 
     // FORK PATCH: #7. Tray menu clicks can arrive without an activation token.
-    if !had_token
-        && !crate::layer::is_cover(window)
-        && crate::hyprland_focus::available()
-    {
+    if !had_token && !crate::layer::is_cover(window) && crate::hyprland_focus::available() {
         let focused = was_visible && crate::hyprland_focus::focus_window(window);
         if !focused {
             let window = window.downgrade();
