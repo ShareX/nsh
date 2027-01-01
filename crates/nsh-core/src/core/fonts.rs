@@ -33,6 +33,31 @@ impl<M: TextEngine> Core<M> {
         self.register_font_now(data)
     }
 
+    /// Registers a font directly from its file on disk when the text engine
+    /// supports file-backed loading and no earlier fonts are waiting on the
+    /// WOFF decoder.
+    ///
+    /// `resolve` is only invoked if no fonts are queued and the text engine
+    /// supports file-backed loading.
+    ///
+    /// Returns `Ok(true)` when registered (calling [`Core::fonts_changed`]),
+    /// `Ok(false)` when the caller should fall back to reading bytes and
+    /// calling [`Core::register_font_or_report`], or `Err` on failure.
+    #[doc(hidden)]
+    pub fn register_font_file(
+        &mut self,
+        mut resolve: impl FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        if !self.waiting_fonts.is_empty() {
+            return Ok(false);
+        }
+        if self.text_engine.register_font_file(&mut resolve)? {
+            self.fonts_changed();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Queues font file `data` until the WOFF decoder is there, with what
     /// `then` makes, when it needs the decoder (asking the platform for it)
     /// or fonts queued before it wait: fonts register in the order they
@@ -140,8 +165,12 @@ impl<M: TextEngine> Core<M> {
             if self.nodes[key as usize].kind == Kind::Text {
                 self.queue_text(key);
             } else {
-                // The platform resolves the input's font again.
-                self.mark(key, dirty::INPUT);
+                if let Some(input) = self.nodes[key as usize].input.as_mut() {
+                    input.empty_line = None;
+                }
+                // The platform resolves the input's font and any density-rounded
+                // line height again.
+                self.mark(key, dirty::INPUT | dirty::INPUT_MEASURE);
             }
         }
     }

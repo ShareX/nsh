@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+use any_engine::AnyEngine;
+
 use super::*;
 use crate::{
     Color, EventKind, IMAGE_SCALES, ImageScales, StyleValue,
@@ -16,6 +18,8 @@ struct FakeEngine {
     layouts: Cell<u32>,
     /// [`TextEngine::draws_colors_from_text`].
     colors_at_draw: bool,
+    /// [`TextEngine::shapes_across_paint_spans`].
+    shapes_across_paint_spans: bool,
     native_input: Cell<bool>,
     /// [`TextEngine::prepares_in_batches`].
     batches: bool,
@@ -83,6 +87,10 @@ impl TextEngine for FakeEngine {
 
     fn draws_colors_from_text(&self) -> bool {
         self.colors_at_draw
+    }
+
+    fn shapes_across_paint_spans(&self) -> bool {
+        self.shapes_across_paint_spans
     }
 
     fn prepares_in_batches(&self) -> bool {
@@ -182,6 +190,7 @@ fn js_events<M: TextEngine>(c: &mut Core<M>) -> Vec<(NodeId, EventKind, EventPay
                     serde_json::json!({ "prop": prop, "key": key.as_str() }),
                 ),
                 JsEvent::Rows(ids) => native(ROOT_ID, "$rows", serde_json::json!(ids)),
+                JsEvent::Typed { .. } => return None,
                 JsEvent::Reply { call, result } => native(
                     ROOT_ID,
                     "$return",
@@ -438,9 +447,18 @@ fn hidden_span_ops(hidden: bool) -> Vec<Op> {
 /// their raw texts 13, 15, 17), on an engine that draws colors from the
 /// text or not; `ops` run before the block's first commit.
 fn three_words(colors_at_draw: bool, ops: Vec<Op>) -> Core<FakeEngine> {
+    three_words_with(colors_at_draw, false, ops)
+}
+
+fn three_words_with(
+    colors_at_draw: bool,
+    shapes_across_paint_spans: bool,
+    ops: Vec<Op>,
+) -> Core<FakeEngine> {
     let mut c = Core::new(
         FakeEngine {
             colors_at_draw,
+            shapes_across_paint_spans,
             ..FakeEngine::default()
         },
         size_pt(320.0, 480.0),
@@ -765,6 +783,56 @@ impl ScrollingPlatform {
             }
         }
         panic!("the list never settled");
+    }
+}
+
+/// A list's scroll view as a platform keeps it: the offset clamped to the
+/// content and the viewport whenever one of them changes (see "Platforms
+/// clamp scroll offsets to the content" in `docs/dev/pitfalls.md`).
+#[derive(Default)]
+struct ClampingScroll {
+    id: NodeId,
+    viewport: f32,
+    content: f32,
+    offset: f32,
+    /// The core's scrolls applied, as a platform counts them.
+    applied: u32,
+}
+
+impl ClampingScroll {
+    fn of(id: NodeId) -> Self {
+        Self {
+            id,
+            ..Self::default()
+        }
+    }
+
+    fn apply(&mut self, batch: &MountBatch) {
+        for item in &batch.items {
+            match item {
+                MountItem::Frame { id, frame } if *id == self.id => {
+                    self.viewport = frame.size.height.0;
+                }
+                MountItem::ScrollContent { id, size } if *id == self.id => {
+                    self.content = size.height.0;
+                }
+                MountItem::ScrollBy { id, dy, .. } if *id == self.id => {
+                    self.offset += dy.0;
+                    self.applied += 1;
+                }
+                MountItem::Command {
+                    id,
+                    command: Command::ScrollTo { y, .. },
+                } if *id == self.id => {
+                    self.offset = y.0;
+                    self.applied += 1;
+                }
+                _ => continue,
+            }
+            self.offset = self
+                .offset
+                .clamp(0.0, (self.content - self.viewport).max(0.0));
+        }
     }
 }
 
@@ -1838,6 +1906,8 @@ fn access_errors(c: &mut Core<FakeEngine>, view: NodeId) -> Vec<String> {
         .collect()
 }
 
+/// One type for the engines fewer tests use.
+pub(super) mod any_engine;
 mod components;
 
 /// Rust components' touches and responder (`touch.rs`).
@@ -1947,6 +2017,8 @@ fn nearest_into_view() -> Op {
 }
 
 /// Components that run once: their views mounted with bindings.
+#[cfg(not(target_arch = "wasm32"))]
+mod videos;
 mod views;
 
 mod rust_desktop;
@@ -2115,7 +2187,7 @@ impl TextEngine for SizedEngine {
 
 /// The `tab_after` overlay `id`'s view was last mounted with in `batch`
 /// (`None` when its props were not mounted).
-fn tab_after_in(batch: &MountBatch, id: NodeId) -> Option<Option<NodeId>> {
+fn tab_after_in(batch: &MountBatch, id: NodeId) -> Option<Option<crate::TabAfter>> {
     batch.items.iter().rev().find_map(|i| match i {
         MountItem::ViewProps { id: at, props } if *at == id => Some(props.tab_after),
         _ => None,
@@ -3736,7 +3808,7 @@ impl TextEngine for BreaksWordsEngine {
 /// absolutely positioned child), as #5252 shows it: the room the text is
 /// measured in is the zero width of that view less the text's inset.
 fn text_in_empty_view(words: &str, style: &[(&str, StyleValue<'_>)]) -> Size<Points> {
-    let mut c = Core::new(BreaksWordsEngine, size_pt(320.0, 480.0));
+    let mut c = Core::any(BreaksWordsEngine, size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -4092,6 +4164,10 @@ mod download_decisions;
 
 mod reconciliation_cleanup;
 
+mod ref_listeners;
+
+mod renewed_views;
+
 mod component_host;
 
 mod host_children;
@@ -4101,6 +4177,8 @@ mod each_placeholder;
 mod canvas_draw;
 
 mod drag;
+
+mod drag_escape;
 
 mod ui_scale;
 
@@ -4948,12 +5026,12 @@ fn request_woff() {
 
 /// A core whose runtime has no WOFF decoder until it asks for it, as a web
 /// runtime published without the decoder's gate; the fonts it registers.
-fn core_without_woff_decoder() -> (Core<FontEngine>, RegisteredFonts) {
+fn core_without_woff_decoder() -> (Core<AnyEngine>, RegisteredFonts) {
     crate::text::woff::reset_for_test(None, Some(request_woff));
     WOFF_REQUESTS.with(|r| r.set(0));
     let engine = FontEngine::default();
     let fonts = engine.fonts.clone();
-    (Core::new(engine, size_pt(320.0, 480.0)), fonts)
+    (Core::any(engine, size_pt(320.0, 480.0)), fonts)
 }
 
 /// What `answer` resolved to, if it did.
@@ -4968,7 +5046,7 @@ fn answer_now<T>(answer: &mut crate::element::Answer<T>) -> Option<T> {
 /// `register_font(data)` in a task of `c`'s, as `registerFont` asks for it
 /// (`Action::RegisterFont`, applied as the core runs its tasks).
 fn register_font_answer(
-    c: &mut Core<FontEngine>,
+    c: &mut Core<AnyEngine>,
     data: &[u8],
 ) -> crate::element::Answer<Result<String, String>> {
     let answer = {
@@ -5113,8 +5191,8 @@ impl TextEngine for CountingPreparedEngine {
 fn kept_text_column(
     engine: &CountingPreparedEngine,
     count: u32,
-) -> (Core<CountingPreparedEngine>, Vec<(NodeId, NodeId)>) {
-    let mut c = Core::new(engine.clone(), Size::new(Points(400.0), Points(300.0)));
+) -> (Core<AnyEngine>, Vec<(NodeId, NodeId)>) {
+    let mut c = Core::any(engine.clone(), Size::new(Points(400.0), Points(300.0)));
     let mut ops = Vec::new();
     let mut ids = Vec::new();
     for i in 0..count {
@@ -5596,6 +5674,7 @@ fn row_around_max_width_text(
 }
 
 mod animation;
+mod controlled_inputs;
 mod events;
 mod focus;
 mod hero_links;
@@ -5608,6 +5687,7 @@ mod overlays;
 mod scroll;
 mod shared_crossfade;
 mod shared_layout;
+mod shared_motion;
 mod shared_scope;
 mod styles;
 mod text_1;

@@ -169,6 +169,8 @@ The calendar opens on the month of the value (a range's start), else today's.
 `numberOfMonths` shows that many months side by side, from the shown one on; Previous and Next turn them one month at
 a time. `firstDayOfWeek` is the day the weeks start on, `0` Sunday (the default) to `6` Saturday; the user's is
 `localeSettings().firstDayOfWeek % 7` ([Regional preferences](../docs/device-and-environment.md#regional-preferences)).
+Picking a day of the shown months leaves them where they are, and an outside day turns them to its month; so does a
+value the app sets.
 
 The header holds Previous, two toggles and Next:
 
@@ -196,7 +198,9 @@ press), as `gpui-base`'s.
 
 The function is asked once per shown day, in the next JS turn, and not again for a day it answered: turning the
 months asks only about the days they bring, so its answer is a pure function of the date. Passing another function
-asks again. A disabled day is `disabled:`: it takes no press, and Return and Space do not pick it.
+asks again. A disabled day is `disabled:`: it takes no press, and Return and Space do not pick it. A key moves to a
+day not answered yet at once; if the answer disables it, the keyboard goes on to the next day that is not disabled,
+else back. Return and Space on such a day pick it once it is answered.
 
 ## Items
 

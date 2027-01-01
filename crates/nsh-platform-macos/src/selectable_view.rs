@@ -56,6 +56,8 @@ struct Texts {
     origins: Vec<((f32, f32), f32)>,
     /// Each text's content box in the area's coordinates.
     frames: Vec<Bounds<Points>>,
+    /// Each text's selection hit box in the area's coordinates.
+    hit_frames: Vec<Bounds<Points>>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
     /// Every line the area shows, when it mounts only those in view.
@@ -81,6 +83,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.frames[i]
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.hit_frames[i]
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {
@@ -147,6 +153,7 @@ fn collect(area: &NshView) -> Texts {
             .origins
             .push(((listed.origin.x.0, listed.origin.y.0), listed.zoom));
         texts.frames.push(listed.frame);
+        texts.hit_frames.push(listed.hit_frame);
         texts.markers.push(listed.marker);
     }
     texts
@@ -159,7 +166,9 @@ impl TextTree for Views {
     type View = NshView;
 
     fn hidden(&self, view: &NshView) -> bool {
-        view.ns().isHidden()
+        // A view animating out is no longer in the area: its text would go
+        // with no batch to list the texts again.
+        view.ns().isHidden() || view.state().live.as_ref().is_some_and(|l| l.dying())
     }
 
     fn text(&self, view: &NshView) -> Option<(Arc<AttributedText>, Bounds<Points>)> {
@@ -170,7 +179,7 @@ impl TextTree for Views {
 
     fn children(&self, view: &NshView, out: &mut Vec<(NshView, Bounds<Points>)>) {
         for child in view.child_views() {
-            let frame = child.ns().frame();
+            let frame = child.view_frame();
             let frame = bounds(
                 point(Points(frame.origin.x as f32), Points(frame.origin.y as f32)),
                 size(
@@ -188,6 +197,10 @@ impl TextTree for Views {
     fn content_offset(&self, view: &NshView) -> (Point<Points>, f32) {
         let (x, y) = crate::scroll::bounds_origin(view);
         (point(Points(x), Points(y)), crate::scroll::zoom(view))
+    }
+
+    fn selection_margins(&self, view: &NshView) -> (Points, Points) {
+        view.state().props().selection_margins
     }
 }
 
@@ -473,22 +486,34 @@ impl AreaSelection {
 
     /// The selected text, as a copy gives it (`None` without a selection,
     /// or one of hidden characters only).
-    pub(crate) fn text(&self) -> Option<String> {
+    pub(crate) fn text(&self, surface: &Surface) -> Option<String> {
+        self.copy(surface).map(|(text, _)| text)
+    }
+
+    /// The selected text of the views there are: what a menu's title
+    /// shows, without waiting for the engine ([`Self::copy`]).
+    pub(crate) fn mounted_text(&self) -> Option<String> {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
-        let texts = collect(&active.area()?);
-        Some(active.model.text(&texts)).filter(|t| !t.is_empty())
+        let text = active.model.text(&collect(&active.area()?));
+        Some(text).filter(|t| !t.is_empty())
     }
 
     /// The selected text and its HTML ([`SelectionModel::html`]: with
     /// bold, italic or links), as a copy puts them on the pasteboard
-    /// (`None` as [`Self::text`]).
-    pub(crate) fn copy(&self) -> Option<(String, Option<String>)> {
+    /// (`None` as [`Self::text`]). The engine makes it when some of the
+    /// area's texts have no view (`EngineControl::selection_copy`).
+    pub(crate) fn copy(&self, surface: &Surface) -> Option<(String, Option<String>)> {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
-        let texts = collect(&active.area()?);
-        let text = active.model.text(&texts);
-        (!text.is_empty()).then(|| (text, active.model.html(&texts)))
+        let area = active.area()?;
+        let mounted = || {
+            let texts = collect(&area);
+            (active.model.text(&texts), active.model.html(&texts))
+        };
+        let mut copy = None;
+        surface.control(|c| copy = Some(c.selection_copy(area.id(), &active.model, mounted)));
+        Some(copy.unwrap_or_else(mounted)).filter(|(text, _)| !text.is_empty())
     }
 
     /// Selects every text of the area last pressed (Cmd+A). False without
@@ -561,7 +586,9 @@ pub(crate) fn down(
     let active = selection_slot.get_or_insert_with(|| Active::new(area));
     let clicks = clicks.max(1) as u32;
     active.over_press = over_press;
-    active.dragging.set(clicks > 1 || shift);
+    // A word or an extended selection over a press target still lets the
+    // press through: only a drag past the slop takes it.
+    active.dragging.set(!over_press && (clicks > 1 || shift));
     // Content may have changed since the last batch looked.
     active.model.texts_changed(&texts);
     active
@@ -802,13 +829,10 @@ fn autoscroll_frame(surface: &Rc<Surface>, scale: f32) -> bool {
     true
 }
 
-/// The batch is applied: the texts of the area that has a selection are
-/// listed again when `dirty` (new content, texts added or gone, or geometry
-/// changed).
-pub(crate) fn end_batch(surface: &Surface, dirty: bool) {
-    if !dirty {
-        return;
-    }
+/// The batch is applied, with new content, texts added or gone, or geometry
+/// changed: the texts of the area that has a selection are listed again. The
+/// selection of an area the batch took out (`gone`) ends with it.
+pub(crate) fn end_batch(surface: &Surface, gone: impl Fn(&NshView) -> bool) {
     let mut slot = surface.selection.area.active.borrow_mut();
     let Some(active) = slot.as_mut() else {
         return;
@@ -820,7 +844,7 @@ pub(crate) fn end_batch(surface: &Surface, dirty: bool) {
         *slot = None;
         return;
     };
-    if !area.state().props().selectable_view {
+    if gone(&area) || !area.state().props().selectable_view {
         drop(slot);
         surface.selection.area.clear(surface);
         return;
@@ -898,8 +922,9 @@ mod tests {
     };
 
     use nsh_core::{
-        AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
-        ResolvedTextStyle, Size, TextEngine, ViewKind, ViewProps, ViewStyle,
+        AttributedText, Bounds, Color, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch,
+        MountItem, Point, Points, ROOT_ID, ResolvedTextStyle, Size, TextEngine, ViewKind,
+        ViewProps, ViewStyle,
     };
     use nsh_engine::Environment;
     use objc2::MainThreadMarker;
@@ -1100,6 +1125,245 @@ mod tests {
             assert!(
                 selected.contains("row 4"),
                 "after scrolling +120pt, viewport y=50 must select through row 4, got `{selected}`"
+            );
+        }
+    }
+
+    /// What is selected in a view a batch takes out goes as the batch ends,
+    /// though the view is freed frames later, deleted once JS lets go of it
+    /// or still animates out: a text alone, one that goes with the area
+    /// around it, and one whose row leaves an area. Another row that goes, or
+    /// a move, keeps it.
+    #[test]
+    fn a_view_taken_out_leaves_nothing_selected() {
+        let _lock = lock_detached();
+        let engine = crate::text::CoreTextEngine::default();
+        const AREA: u32 = 100;
+        const ROW: u32 = 101;
+        const TEXT: u32 = 102;
+        const OTHER_ROW: u32 = 103;
+        const OTHER_TEXT: u32 = 104;
+        let delete = |ids: &[u32]| -> Vec<MountItem> {
+            ids.iter().map(|&id| MountItem::Delete { id }).collect()
+        };
+        let remove = |id| vec![MountItem::Remove { id }];
+        let fade = |mut items: Vec<MountItem>| {
+            items.insert(
+                0,
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    delete: Some(LayoutTransition::new(LayoutCurve::Linear, 1000.0)),
+                    ..Default::default()
+                }),
+            );
+            items
+        };
+        for (in_area, out) in [
+            (false, delete(&[TEXT, ROW])),
+            (false, remove(ROW)),
+            (false, fade(delete(&[TEXT, ROW]))),
+            (true, delete(&[TEXT, ROW])),
+            (true, fade(delete(&[TEXT, ROW]))),
+            (true, delete(&[TEXT, ROW, AREA])),
+            (true, remove(AREA)),
+        ] {
+            let surface = mounted_surface(300.0, 120.0);
+            let mut area_props = Box::<ViewProps>::default();
+            area_props.selectable_view = in_area;
+            let mut items = vec![
+                MountItem::Create {
+                    id: AREA,
+                    kind: ViewKind::View,
+                },
+                frame_item(AREA, 0.0, 0.0, 300.0, 120.0),
+                MountItem::ViewProps {
+                    id: AREA,
+                    props: area_props,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: AREA,
+                    before: None,
+                },
+            ];
+            for (row, id, y) in [(ROW, TEXT, 0.0), (OTHER_ROW, OTHER_TEXT, 40.0)] {
+                items.extend([
+                    MountItem::Create {
+                        id: row,
+                        kind: ViewKind::View,
+                    },
+                    frame_item(row, 0.0, y, 300.0, 40.0),
+                    MountItem::Insert {
+                        parent: AREA,
+                        child: row,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(id, 0.0, 0.0, 300.0, 32.0),
+                    MountItem::Insert {
+                        parent: row,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+                let mut item = make_row_text(&engine, id, "selected words", 300.0);
+                if let MountItem::Text { text, .. } = &mut item {
+                    Arc::make_mut(text).selectable = (!in_area).then_some(true);
+                }
+                items.push(item);
+            }
+            apply_batch(&surface, &MountBatch { items });
+
+            let view = |id: u32| surface.mounter.borrow().views[&id].clone();
+            if in_area {
+                down(&surface, &view(AREA), 1.0, 10.0, 3, false, false);
+            } else {
+                crate::text::selection_down(
+                    &surface,
+                    Some(&view(TEXT)),
+                    1.0,
+                    10.0,
+                    3,
+                    false,
+                    false,
+                );
+            }
+            let selected = || crate::text::selection_text(&surface);
+            assert_eq!(selected().as_deref(), Some("selected words"));
+
+            let mut kept = delete(&[OTHER_TEXT, OTHER_ROW]);
+            kept.extend(remove(ROW));
+            kept.push(MountItem::Insert {
+                parent: AREA,
+                child: ROW,
+                before: None,
+            });
+            apply_batch(&surface, &MountBatch { items: kept });
+            assert_eq!(selected().as_deref(), Some("selected words"));
+
+            // Held, as the views waiting to be freed are.
+            let held = [AREA, ROW, TEXT].map(view);
+            let case = format!("area {in_area}, {out:?}");
+            apply_batch(&surface, &MountBatch { items: out });
+            assert_eq!(selected(), None, "{case}");
+            assert!(!crate::text::can_copy(&surface), "{case}");
+            drop(held);
+        }
+    }
+
+    /// A double, triple or Shift click over a press target, in a
+    /// `<View selectable>` or a selectable `<Text>`, selects as elsewhere
+    /// and still lets `onPress` through: only a drag past the slop takes the
+    /// press, and goes on by what the click selected.
+    #[test]
+    fn clicks_over_a_press_target_select_and_let_the_press_through() {
+        let _lock = lock_detached();
+        let engine = crate::text::CoreTextEngine::default();
+        const AREA: u32 = 300;
+        const TEXT: u32 = 301;
+
+        for in_area in [true, false] {
+            let surface = mounted_surface(300.0, 80.0);
+            let mut area_props = Box::<ViewProps>::default();
+            area_props.selectable_view = in_area;
+            let mut text_item = make_row_text(&engine, TEXT, "click button label", 300.0);
+            if let MountItem::Text { text, .. } = &mut text_item {
+                Arc::make_mut(text).selectable = (!in_area).then_some(true);
+            }
+            let items = vec![
+                MountItem::Create {
+                    id: AREA,
+                    kind: ViewKind::View,
+                },
+                frame_item(AREA, 0.0, 0.0, 300.0, 80.0),
+                MountItem::ViewProps {
+                    id: AREA,
+                    props: area_props,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: AREA,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: TEXT,
+                    kind: ViewKind::Text,
+                },
+                frame_item(TEXT, 0.0, 0.0, 300.0, 40.0),
+                MountItem::Insert {
+                    parent: AREA,
+                    child: TEXT,
+                    before: None,
+                },
+                text_item,
+            ];
+            apply_batch(&surface, &MountBatch { items });
+            let area = surface.mounter.borrow().views[&AREA].clone();
+            let text = surface.mounter.borrow().views[&TEXT].clone();
+
+            for (x, clicks, shift, selected) in [
+                (12.0, 1, false, None),
+                (12.0, 2, false, Some("click")),
+                (12.0, 3, false, Some("click button label")),
+                (290.0, 1, true, Some("click button label")),
+            ] {
+                if in_area {
+                    down(&surface, &area, x, 10.0, clicks, shift, true);
+                    assert!(
+                        !up(&surface),
+                        "area over_press clicks={clicks} shift={shift} must not cancel press"
+                    );
+                } else {
+                    crate::text::selection_down(
+                        &surface,
+                        Some(&text),
+                        x,
+                        10.0,
+                        clicks,
+                        shift,
+                        true,
+                    );
+                    assert!(
+                        !crate::text::selection_up(&text),
+                        "text over_press clicks={clicks} shift={shift} must not cancel press"
+                    );
+                }
+                assert_eq!(
+                    crate::text::selection_text(&surface).as_deref(),
+                    selected,
+                    "in_area={in_area} over_press clicks={clicks} shift={shift}"
+                );
+            }
+
+            // Dragging past SLOP_PRESS (10pt) over a press target still selects.
+            if in_area {
+                down(&surface, &area, 12.0, 10.0, 2, false, true);
+                assert!(drag(&surface, &area, 40.0, 0.0, 52.0, 10.0));
+                assert!(up(&surface));
+            } else {
+                crate::text::selection_down(&surface, Some(&text), 12.0, 10.0, 2, false, true);
+                assert!(crate::text::selection_drag(&text, 40.0, 0.0, 52.0, 10.0));
+                assert!(crate::text::selection_up(&text));
+            }
+            assert!(
+                crate::text::selection_text(&surface).is_some(),
+                "in_area={in_area} dragging past SLOP_PRESS must still select"
+            );
+
+            // Without a press target underneath, double-click still word-selects.
+            if in_area {
+                down(&surface, &area, 12.0, 10.0, 2, false, false);
+                assert!(up(&surface));
+            } else {
+                crate::text::selection_down(&surface, Some(&text), 12.0, 10.0, 2, false, false);
+                assert!(crate::text::selection_up(&text));
+            }
+            assert_eq!(
+                crate::text::selection_text(&surface).as_deref(),
+                Some("click"),
+                "in_area={in_area} non-press double-click must still select the word"
             );
         }
     }

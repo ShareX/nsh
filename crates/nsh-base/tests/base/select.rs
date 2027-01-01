@@ -55,6 +55,8 @@ struct HarnessProps {
     controlled_query: bool,
     /// What each opening's query starts with (`defaultQuery`).
     default_query: Option<String>,
+    /// A 40-point `header` that says `Choose food`.
+    header: bool,
 }
 
 fn fruits() -> Vec<SelectItem> {
@@ -93,6 +95,7 @@ fn props(items: Vec<SelectItem>) -> HarnessProps {
         space: None,
         controlled_query: false,
         default_query: None,
+        header: false,
     }
 }
 
@@ -142,6 +145,13 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         items.set(vec![
             SelectItem::new("kiwi", "Kiwi"),
             SelectItem::new("celery", "Celery"),
+        ])
+    });
+    on_key("f2", move |_| {
+        items.set(vec![
+            SelectItem::new("mango", "Mango"),
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple"),
         ])
     });
     on_key("f3", move |_| {
@@ -228,6 +238,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
+    }
+    if props.header {
+        el = el.header(
+            view()
+                .test_id("header")
+                .h(px(40.0))
+                .child(text("Choose food")),
+        );
     }
     view()
         .pt(px(100.0))
@@ -338,6 +356,18 @@ impl App {
             .map(|(id, _)| *id)
             .max()
             .unwrap_or_else(|| panic!("no {role:?}"))
+    }
+
+    /// The bounds of the view `selector` names, on the screen.
+    fn bounds(&self, selector: &str) -> Bounds<Points> {
+        let id = self.app.screen().id(selector).unwrap();
+        self.app
+            .screen()
+            .layout_nodes()
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.bounds)
+            .unwrap_or_else(|| panic!("`{selector}` is not laid out"))
     }
 
     fn trigger(&self) -> ViewProps {
@@ -1389,6 +1419,47 @@ fn a_search_keystroke_in_a_long_list_sends_only_the_rows_in_view() {
     assert!(items < 600, "{items} mount items for a keystroke");
 }
 
+/// The header is the popup's or sheet's first child, above the search field
+/// and outside the rows' scroll view: a list taller than its room shrinks
+/// under it.
+#[test]
+fn the_header_stays_above_the_search_field_and_a_long_list() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = start_on(
+            HarnessProps {
+                header: true,
+                searchable: true,
+                ..props(many(200))
+            },
+            os,
+            idiom,
+            false,
+        );
+        assert!(!app.shows("Choose food"));
+        app.open_list();
+        app.see("Item 0");
+        app.wait(Duration::from_millis(400)).unwrap();
+        let header = app.bounds("id:header");
+        let search = app.bounds("id:food-search");
+        let list = app.bounds("role:listbox");
+        assert_eq!(header.size.height, px(40.0), "{os:?}: it keeps its height");
+        assert_eq!(header.bottom(), search.origin.y, "{os:?}");
+        assert!(search.bottom() <= list.origin.y, "{os:?}");
+        assert!(
+            list.bottom() <= px(844.0),
+            "{os:?}: the list fits: {list:?}"
+        );
+        // It shows with no row too, and again at the next opening.
+        app.type_text("id:food-search", "zzz").unwrap();
+        app.see("No match");
+        assert!(app.shows("Choose food"));
+        app.back().unwrap();
+        app.gone("text:Choose food");
+        app.open_list();
+        app.see("Choose food");
+    }
+}
+
 // 7. Typeahead.
 
 #[test]
@@ -1568,6 +1639,90 @@ fn the_highlighted_row_is_revealed_once_when_it_is_not_in_view() {
     assert!(page > 5 && page < 100, "a page of {page}");
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct PaddedProps {}
+
+/// A select of 200 items whose list has a padding of 8 pt.
+#[component]
+fn Padded(_props: PaddedProps) -> impl IntoElement {
+    view().p(px(20.0)).child(
+        select()
+            .items(many(200))
+            .default_value("item0")
+            .accessibility_label("Padded")
+            .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
+            .render_item(|e: &SelectEntry| text(e.title.clone()))
+            .list_class("py-2"),
+    )
+}
+
+#[test]
+fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
+    let mut config =
+        EngineConfig::new(nsh_testing::windowed_root_with::<Padded>(|| PaddedProps {}));
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    let bounds = |s: &nsh_testing::Screen, selector: &str| {
+        s.layout(selector).unwrap().map(|layout| layout.bounds)
+    };
+    app.press_key("end").unwrap();
+    app.wait_until(
+        "the padding under the last row",
+        Duration::from_secs(5),
+        |s| {
+            let list = bounds(s, "role:listbox").unwrap();
+            bounds(s, "role:option[Item 199]").is_some_and(|row| {
+                let gap = list.origin.y + list.size.height - row.origin.y - row.size.height;
+                (gap.0 - 8.0).abs() < 0.5
+            })
+        },
+    )
+    .unwrap();
+    app.press_key("home").unwrap();
+    app.wait_until(
+        "the padding over the first row",
+        Duration::from_secs(5),
+        |s| {
+            let list = bounds(s, "role:listbox").unwrap();
+            bounds(s, "role:option[Item 0]")
+                .is_some_and(|row| (row.origin.y.0 - list.origin.y.0 - 8.0).abs() < 0.5)
+        },
+    )
+    .unwrap();
+}
+
+/// Closed before the list says where End took it, the list opens again at
+/// the chosen item, not at the end.
+#[test]
+fn a_scroll_the_close_cuts_off_does_not_move_the_next_opening() {
+    let mut config =
+        EngineConfig::new(nsh_testing::windowed_root_with::<Padded>(|| PaddedProps {}));
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:option[Item 0]").unwrap();
+    app.settle();
+    app.press_keys(&["end", "escape"]).unwrap();
+    app.wait_until("the list closed", Duration::from_secs(5), |s| {
+        s.layout("role:listbox").unwrap().is_none()
+    })
+    .unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.settle();
+    let at = |selector: &str| app.screen().layout(selector).unwrap().map(|l| l.bounds);
+    let list = at("role:listbox").unwrap();
+    let row = at("role:option[Item 0]").expect("the chosen item is in view");
+    assert!(
+        (row.origin.y.0 - list.origin.y.0 - 8.0).abs() < 0.5,
+        "{row:?} in {list:?}"
+    );
+}
+
 #[test]
 fn opening_reveals_the_chosen_item() {
     let mut app = desktop(HarnessProps {
@@ -1654,6 +1809,26 @@ fn on_macos_the_chosen_item_opens_over_the_trigger() {
     // With nothing chosen there is no row to lay over it: below.
     let frame = popup_frame_on(Os::MacOs, props(fruits()));
     assert_eq!(frame.origin.y, px(130.0), "{frame:?}");
+}
+
+/// The header's height counts: the chosen row still lies over the trigger,
+/// the popup starting higher by the header.
+#[test]
+fn a_header_keeps_the_chosen_item_over_the_trigger_on_macos() {
+    let mut app = desktop(HarnessProps {
+        value: Some("apple".into()),
+        header: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.see_row(">Apple ✓");
+    let row = app.bounds("role:option[Apple]");
+    let trigger = app.bounds("id:trigger");
+    // Within the rounding to whole points.
+    let off = row.center().y.0 - trigger.center().y.0;
+    assert!(off.abs() < 1.0, "{row:?} {trigger:?}");
+    // Its section's title is between them.
+    assert!(app.bounds("id:header").bottom() < row.origin.y);
 }
 
 #[test]
@@ -2025,6 +2200,21 @@ fn the_highlight_follows_its_item_when_the_items_change() {
     app.key("down");
     app.see_row(">Apple");
     app.key("f5");
+    app.see_row(">Kiwi");
+}
+
+#[test]
+fn the_highlight_follows_the_replacement_item_after_same_index_fallback() {
+    let mut app = focused(props(fruits()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Apple is removed; the fallback lands on the same index 0 (Kiwi).
+    app.key("f5");
+    app.see_row(">Kiwi");
+    // A subsequent update moves Kiwi to index 1 and reintroduces Apple at index 2.
+    // The highlight must follow Kiwi, not jump back to the stale Apple value.
+    app.key("f2");
+    app.see("Mango");
     app.see_row(">Kiwi");
 }
 

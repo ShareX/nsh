@@ -132,6 +132,9 @@ enum Target {
     Main,
     /// A window of the app's own: the dialog root carrying the ref.
     Own(ElementRef),
+    /// A window JS opened ([`js_window`]): its dialog root. The components
+    /// it is given to are JS's, which may show them in another window later.
+    Js(ElementRef),
 }
 
 /// A window (TS: `WindowRef`): the app root's ref ([`main_window`], the
@@ -218,10 +221,10 @@ pub fn current_window() -> WindowRef {
 }
 
 /// The ref of a window JS opened (`<Window>` of `nsh/desktop`) at node
-/// `node`, under its own owner, for the Rust components rendered inside it:
-/// [`current_window`] finds it as it finds a [`window`]'s, with the state
-/// and title bar area `reported` gives and [`WindowRef::report`] keeps, and
-/// the close presses it passes on.
+/// `node`, for the Rust components rendered inside it, with the owner of
+/// its signals: the state and title bar area `reported` gives and
+/// [`WindowRef::report`] keeps, and the close presses it passes on.
+/// [`WindowRef::provided_under`] makes it their [`current_window`].
 /// Commands go to the node; JS keeps its own handle of the window.
 pub(crate) fn js_window(
     id: &str,
@@ -235,22 +238,28 @@ pub(crate) fn js_window(
             if let Some(target) = element.target() {
                 target.attach(node);
             }
-            let this = WindowRef {
+            WindowRef {
                 id: Rc::from(id),
-                target: Target::Own(element),
+                target: Target::Js(element),
                 state: Some(super::signal(reported.0)),
                 title_bar: Some(super::signal(reported.1)),
                 close: None,
                 close_press: Some(super::signal((0, CloseReason::default()))),
                 early: None,
-            };
-            super::provide_context(this.clone());
-            this
+            }
         })
     })
 }
 
 impl WindowRef {
+    /// A new owner whose context is `above`'s with this window as the
+    /// [`current_window`]; `above` does not dispose it.
+    pub(crate) fn provided_under(&self, above: Owner) -> Owner {
+        above
+            .run(|| super::create_root(|| super::provide_context(self.clone())))
+            .0
+    }
+
     /// Its id: the app's (`"main"` is a conventional first-window id, with
     /// no special behavior).
     pub fn id(&self) -> &str {
@@ -263,11 +272,15 @@ impl WindowRef {
         self.id.as_ref() == "main"
     }
 
-    /// The ref on a window of the app's own's dialog root (its node is the
-    /// window's root node); `None` for the app root's ref.
+    /// The ref on the dialog root of the window what is bound under it
+    /// stays in (its node is the window's root node): a [`window`]'s, whose
+    /// content goes with it. `None` for the app root's ref and for a window
+    /// JS opened: a component in it may move to another window, so its
+    /// bindings are where its host is
+    /// ([`ViewKey::window`](super::keys::ViewKey::window)).
     pub(crate) fn dialog_root(&self) -> Option<super::ElementRef> {
         match &self.target {
-            Target::Main => None,
+            Target::Main | Target::Js(_) => None,
             Target::Own(element) => Some(*element),
         }
     }
@@ -306,6 +319,7 @@ impl WindowRef {
                 }
                 _ => element.send(Command::Desktop(Box::new(command))),
             },
+            Target::Js(element) => element.send(Command::Desktop(Box::new(command))),
         }
     }
 
@@ -1172,10 +1186,11 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
 /// (TS: `Application.cancelQuitRequest`). For an intercepted system
 /// request, this cancels logout or shutdown too (on Windows, the user can
 /// still end the session anyway). Call [`quit`] to approve instead.
+/// On macOS, a script that asked the app to quit waits for the same answer.
 /// Repeated requests share the pending confirmation until answered.
-/// System requests left unanswered are cancelled after 110 seconds (on
-/// macOS, before AppKit's logout timeout). Removing the last listener also
-/// cancels them.
+/// Requests of the system or a script left unanswered are cancelled after
+/// 110 seconds (on macOS, before AppKit's logout timeout). Removing the last
+/// listener also cancels them.
 /// Nothing happens without a pending request or on other platforms.
 pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
@@ -1312,9 +1327,10 @@ pub fn on_quit_request(f: impl Fn() + 'static) {
 }
 
 /// Runs `f` each time the OS asks the app to show itself (TS:
-/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, or a
-/// later launch on Windows and Linux. The app opens or focuses the window
-/// it wants; nothing shows implicitly. Removed with the current owner.
+/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, a later
+/// launch on Windows and Linux, or a notification press on Linux. The app
+/// opens or focuses the window it wants; nothing shows implicitly. Removed
+/// with the current owner.
 pub fn on_reopen(f: impl Fn() + 'static) {
     let owner = Owner::current();
     let listener: super::quit::ReopenListener = Rc::new(move || owner.run(&f));
@@ -1576,9 +1592,8 @@ impl MenuItem {
     /// the color of the menu's text; a bitmap keeps its colors. It loads
     /// off the main thread and shows once it has (one that fails to load
     /// leaves the item without an icon, with a warning). GTK's menus show
-    /// no icons beside labels, and a terminal shows no images. Android's own
-    /// selection menu (`selectionMenu`) shows none either; some
-    /// manufacturers' versions show them in its overflow. For an SF Symbol
+    /// no icons beside labels, and a terminal shows no images. Android's
+    /// selection menu shows them in its overflow. For an SF Symbol
     /// name for iOS header menus, use [`Self::symbol`] instead.
     pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
         self.icon = Some(src.into());
@@ -1701,11 +1716,11 @@ fn decode(
         .collect()
 }
 
-/// Decodes the items of a selectable view's selection menu
-/// ([`super::Element::selection_menu`]), keeping their handlers under a
+/// Decodes the items of a selectable view's context menu
+/// ([`super::Element::context_menu`]), keeping their handlers under a
 /// generation that a cleanup drops when the binding is replaced or the
 /// owner goes. Shown on every OS, not the desktops alone.
-pub(crate) fn register_selection_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
+pub(crate) fn register_context_menu(items: Vec<MenuItem>) -> Vec<desktop::MenuItem> {
     let menus = super::view_menus();
     let owner = Owner::current();
     let mut handlers = Vec::new();
@@ -1732,13 +1747,16 @@ fn desktop_os() -> bool {
 /// bar of each normal [`window`], not shown while its title bar is hidden
 /// (its shortcuts still work: a title bar of the app's own shows its menus
 /// with [`popup_menu`]), whose window roles act on that window. Linux does
-/// not show it yet: it belongs to the hidden app host. Call it again to change it; in an [`effect`] it follows
+/// not show it yet: it belongs to the hidden app host. On an iPad it is the
+/// app's main menu: the menu bar (iPadOS 26 and later), or the shortcuts
+/// listed while Command is held on a hardware keyboard. Call it again to change it; in an [`effect`] it follows
 /// the signals it reads. The items' handlers run while the current owner
 /// lives: the menu stays after it, inert, until it is set again.
 ///
 /// [`effect`]: super::effect
 pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
-    if !desktop_os() {
+    // iOS shows it on an iPad.
+    if !desktop_os() && super::os() != Os::Ios {
         return;
     }
     let menus = super::view_menus();
@@ -1755,7 +1773,7 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
     let mut handlers = Vec::new();
     let items = desktop::MenuItem::with_inline_expanded(&decode(
         items,
-        super::os() == Os::MacOs,
+        crate::keymap::apple_keys(super::os(), false),
         &owner,
         &mut handlers,
     ));
@@ -1863,7 +1881,7 @@ pub struct TrayClickEvent {
     /// The icon's frame on the screen, in points, in the coordinates of
     /// [`displays`] and [`WindowRef::set_bounds`]: where to place a window
     /// beside it. `None` when the system does not say where the icon is
-    /// (always on Linux).
+    /// (Linux on Wayland).
     pub bounds: Option<Bounds<Points>>,
     /// Which click it was. [`Tray::on_click`] only sees
     /// [`TrayClickKind::Primary`] and [`TrayClickKind::Keyboard`].

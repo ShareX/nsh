@@ -158,37 +158,48 @@ impl<M: TextEngine> Core<M> {
                         _ => false,
                     })
                 });
-            if let Some(j) = queued
-                && !keep_earlier
-            {
-                self.mount[j] = MountItem::ScrollContent { id, size };
-            }
-            if queued.is_none() || keep_earlier {
-                scroll.content_item = Some((batch, self.mount.len()));
+            let content_at = queued.filter(|_| !keep_earlier).unwrap_or(self.mount.len());
+            if content_at < self.mount.len() {
+                self.mount[content_at] = MountItem::ScrollContent { id, size };
+            } else {
+                scroll.content_item = Some((batch, content_at));
                 self.mount.push(MountItem::ScrollContent { id, size });
             }
             // Right to left, a horizontal scroll view starts at its right
-            // end and keeps its distance from it as the content changes.
+            // end and keeps its distance from it as the content changes. The
+            // start goes before the scrolls already asked for: a
+            // `contentOffset`, or a scroll as the view mounts, is where it
+            // opens. Content shorter than the viewport lies at the viewport's
+            // right (`Core::frame_geometry`) and has nothing to scroll over.
             if kind == Kind::Scroll && scroll.horizontal && rtl {
                 match old {
-                    None => self.commands.push((
-                        id,
-                        Command::ScrollTo {
-                            x: (size.width - Points(viewport)).max(Points::ZERO),
-                            y: Points::ZERO,
-                            animated: false,
-                        },
-                    )),
-                    Some(old) if old.width != size.width => {
-                        let dx = size.width - old.width;
-                        self.mount.push(MountItem::ScrollBy {
+                    None => self.commands.insert(
+                        0,
+                        (
                             id,
-                            dx,
-                            dy: Points::ZERO,
-                        });
-                        self.scroll_issued(key, PendingScroll::By(dx.0));
+                            Command::ScrollTo {
+                                x: (size.width - Points(viewport)).max(Points::ZERO),
+                                y: Points::ZERO,
+                                animated: false,
+                            },
+                        ),
+                    ),
+                    Some(old) => {
+                        let viewport = Points(viewport);
+                        let dx = size.width.max(viewport) - old.width.max(viewport);
+                        if dx != Points::ZERO {
+                            // Platforms clamp the offset to the content:
+                            // scroll before it shrinks, after it grows.
+                            let at = if dx < Points::ZERO {
+                                content_at
+                            } else {
+                                self.mount.len()
+                            };
+                            let dy = Points::ZERO;
+                            self.mount.insert(at, MountItem::ScrollBy { id, dx, dy });
+                            self.scroll_issued(key, PendingScroll::By(dx.0));
+                        }
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -291,6 +302,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.hidden_in_text = hidden;
+        self.selected_texts_changed(key);
+        let node = &self.nodes[key as usize];
         if !node.created {
             // Its new view gets both (`ensure_created`).
             return;
@@ -311,6 +324,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.spare = spare;
+        self.selected_texts_changed(key);
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];
@@ -341,6 +355,19 @@ impl<M: TextEngine> Core<M> {
         }
         let (id, props) = (node.id, node.mounted_props());
         self.mount.push(MountItem::ViewProps { id, props });
+    }
+
+    /// The borders of list `key`, laid out as `l`, when it scrolls itself:
+    /// the start and both sides together along its main axis, then across
+    /// it. Its cells lie inside them, as a scroll view's children do, while
+    /// the platforms scroll it in its whole frame. A mirrored list counts
+    /// from its right.
+    pub(super) fn list_border(&self, key: Key, l: &taffy::Layout) -> ((f32, f32), (f32, f32)) {
+        let b = &l.border;
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let x = if list.mirrored { b.right } else { b.left };
+        let (x, y) = ((x, b.left + b.right), (b.top, b.top + b.bottom));
+        if list.horizontal { (x, y) } else { (y, x) }
     }
 
     /// [`Core::update_lists`] for list `key`; `outer`: where a list in its
@@ -376,11 +403,24 @@ impl<M: TextEngine> Core<M> {
         let (id, events) = (node.id, node.events);
         let horizontal = list.horizontal;
         let l = self.rounded_layout(node.layout.expect("list layout"));
-        let (main, cross) = match &outer {
+        // `cells_inset`: where the cells start in the list's frame.
+        let (main, cross, cells_inset, borders) = match &outer {
             // The view's viewport, and the list's content box across.
-            Some(o) => (o.viewport, o.cross),
-            None if horizontal => (l.size.width, l.size.height),
-            None => (l.size.height, l.size.width),
+            Some(o) => (o.viewport, o.cross, o.inset, (0.0, 0.0)),
+            None => {
+                let (main, cross) = if horizontal {
+                    (l.size.width, l.size.height)
+                } else {
+                    (l.size.height, l.size.width)
+                };
+                let (along, across) = self.list_border(key, &l);
+                (
+                    (main - along.1).max(0.0),
+                    (cross - across.1).max(0.0),
+                    (along.0, across.0),
+                    (along.1, across.1),
+                )
+            }
         };
         let main_of = |s: taffy::Size<f32>| if horizontal { s.width } else { s.height };
 
@@ -456,21 +496,28 @@ impl<M: TextEngine> Core<M> {
             .as_ref()
             .and_then(|s| s.content)
             .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
-        let asked_instant = outer
+        let asked = outer
             .is_none()
             .then(|| {
                 self.nodes[key as usize]
                     .scroll
                     .as_ref()
                     .and_then(|s| s.asked)
-                    .and_then(|a| a.instant_target())
             })
             .flatten();
+        let asked_instant = asked.and_then(|a| a.instant_target());
         let list = self.nodes[key as usize].list.as_mut().expect("list");
+        // A scroll asked of it in this commit (`ask_outer`) is in its offset
+        // already, which may be past the last end.
+        if asked.is_none() {
+            list.clamp_to_anchored_end();
+        }
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;
+        list.grew |= grew;
         list.viewport = main;
+        list.border_start = if outer.is_none() { cells_inset.0 } else { 0.0 };
         list.inset = inset;
         list.offset += anchor;
         // A splice above the viewport already moved the offset, to keep
@@ -491,21 +538,45 @@ impl<M: TextEngine> Core<M> {
             && list.follow_end.is_some()
             && !list.inverted
             && !list.pinned()
-            && list.content_len() < old_len
+            && list.content_len() + borders.0 < old_len - list.held
             && !list.user_owns_scroll()
         {
             let clamped = list.offset.min(list.end_offset());
             anchor += clamped - list.offset;
             list.offset = clamped;
         }
-        // A row growing under its own layout animation (a reveal) moves
-        // the end while its frames slide: a scroll to the new end would
-        // land at once, ahead of them, so the list keeps its place.
+        // A row or section growing along the list's axis under its own
+        // layout animation (a reveal) moves the end while its frames slide:
+        // a scroll to the new end would land at once, ahead of them, so the
+        // list keeps its place. A cross-axis or frame-only animation inside
+        // a cell does not push the end along.
         let revealing = !self.scoped_layout.is_empty() && {
+            let ratio = main_of(self.frame_ratio());
+            // A box's rounded extent can vary by 1 device pixel as content above
+            // shifts its origin; require growth beyond 1 device pixel to count as
+            // a reveal.
+            let one_px = if ratio > 0.0 { 1.01 / ratio } else { 0.0 };
             let scoped = &self.scoped_layout;
-            scoped.iter().any(|&(scope, ..)| {
-                self.key(scope)
-                    .is_ok_and(|k| k != key && self.is_within(k, key))
+            scoped.iter().any(|&(scope, _, own_frame)| {
+                if own_frame {
+                    return false;
+                }
+                let Ok(k) = self.key(scope) else {
+                    return false;
+                };
+                if k == key || !self.is_within(k, key) {
+                    return false;
+                }
+                let size = self.nodes[k as usize].frame.size;
+                let prev = if horizontal {
+                    size.width.0
+                } else {
+                    size.height.0
+                };
+                let prev = if prev.is_nan() { 0.0 } else { prev };
+                self.nodes[k as usize]
+                    .layout
+                    .is_some_and(|layout| main_of(self.rounded_layout(layout).size) - prev > one_px)
             })
         };
         let list = self.nodes[key as usize].list.as_mut().expect("list");
@@ -513,6 +584,8 @@ impl<M: TextEngine> Core<M> {
         // Inverted lists keep their distance from the end instead;
         // `maintainVisibleContentPosition` follows the end near it.
         anchor += list.anchor_end(anchor);
+        // Before the commands, which may send the list past its end.
+        list.hold_end();
         // The last scroll command's target moves as its cells are
         // measured: the list follows it.
         let mut retarget = None;
@@ -630,6 +703,13 @@ impl<M: TextEngine> Core<M> {
             self.commands.push((id, command));
         }
 
+        // Before new rows are bound: a row that changed is not measured yet.
+        let node = &mut self.nodes[key as usize];
+        if let (Some(list), Some(scroll)) = (&mut node.list, &node.scroll) {
+            let (x, y) = scroll.offset;
+            list.land_in_place(if horizontal { x } else { y }, anchor, &scrolls_to);
+        }
+
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
@@ -707,13 +787,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // A reclaimed row can become ready without a render. Measure
-            // it before computing any positions, without moving the anchor.
+            // it before computing any positions.
             *entry = geometry(self, index, slot.cell);
             if let Some(row) = entry
                 && self.awaiting_renders.binary_search(&row.cell).is_err()
             {
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
-                list.measured_unknown(index, main_of(row.size));
+                anchor += list.measured_unknown(index, main_of(row.size));
             }
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
@@ -729,7 +809,10 @@ impl<M: TextEngine> Core<M> {
         // Cells left without an item, or not showing theirs yet (a paced
         // bind, or one the frame's rounds did not reach), still show their
         // last one. Those in the render window (the data changed, the list
-        // jumped) would show through: move them out of sight. They, the ones
+        // jumped) would show through: move them out of sight. So are those
+        // past the end of content that got shorter: hidden or not, they
+        // keep a browser's scroll range at its old length, so it neither
+        // comes back to the content nor reports that it did. They, the ones
         // never placed, any cell laid out again while unbound (the list
         // resized across its cross axis, or styles/clipping/children changed
         // inside it while its mounted frame stayed stale), any unbound cell
@@ -761,8 +844,8 @@ impl<M: TextEngine> Core<M> {
                 bound_end = bound_end.max(cell_end);
             }
         }
-        let motion = outer.is_none() && self.list_motion.active();
-        if motion {
+        let motion = self.list_motion.active();
+        if motion && outer.is_none() {
             let cells: Vec<Key> = list
                 .slots
                 .iter()
@@ -772,9 +855,6 @@ impl<M: TextEngine> Core<M> {
             self.note_cell_starts(cells);
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
-        // In its parent's viewport, the cells start inside the list's
-        // border and padding.
-        let inset = outer.map_or((0.0, 0.0), |o| o.inset);
         let unbound: Vec<Key> = list
             .slots
             .iter()
@@ -796,11 +876,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let (start, size) = if horizontal {
-                (frame.origin.x.0 - inset.0, frame.size.width.0)
+                (frame.origin.x.0 - cells_inset.0, frame.size.width.0)
             } else {
-                (frame.origin.y.0 - inset.0, frame.size.height.0)
+                (frame.origin.y.0 - cells_inset.0, frame.size.height.0)
             };
-            if start + size <= window_start || start >= window_end {
+            // Past the end of the content, a browser still scrolls to it.
+            let past_end = start + size > content_len + 1.0;
+            if !past_end && (start + size <= window_start || start >= window_end) {
                 if changed
                     || self.nodes[cell as usize].relaid
                     || inverted_shifted
@@ -840,13 +922,9 @@ impl<M: TextEngine> Core<M> {
                      mut main_at: f32,
                      (x, width): (f32, f32)| {
             let list = this.nodes[key as usize].list.as_ref().expect("list");
-            let mut x = x;
-            if outer.is_some() {
-                main_at += inset.0;
-                x += inset.1;
-            }
+            main_at += cells_inset.0;
             let cell_cross = if horizontal { size.height } else { size.width };
-            x = list.align_cross(x, width, cell_cross);
+            let x = cells_inset.1 + list.align_cross(x, width, cell_cross);
             let frame = if horizontal {
                 rect(main_at, x, size.width, cell_cross)
             } else {
@@ -962,7 +1040,13 @@ impl<M: TextEngine> Core<M> {
             size_pt(cross, content_len)
         };
         self.note_list_content_size(key, content);
+        self.list_motion.appear(&placed);
         if let Some(o) = &outer {
+            if motion {
+                // Its scrolling is the view's around it: only the cells
+                // that show another row than they did are led here.
+                self.move_list_cells(key, id, horizontal, 0.0, placed);
+            }
             // The view around the list scrolls (the commit sends it at
             // its end; a scroll to an offset after the anchoring, which
             // it supersedes), and the list takes its new length in layout.
@@ -975,6 +1059,14 @@ impl<M: TextEngine> Core<M> {
             self.sync_spacer(key, false);
             return;
         }
+        // What the platforms scroll in the list's whole frame.
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let content_len = content_len + borders.0 + list.held;
+        let content = if horizontal {
+            size_pt(content_len, cross + borders.1)
+        } else {
+            size_pt(cross + borders.1, content_len)
+        };
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
         let list = self.nodes[key as usize].list.as_mut().expect("list");

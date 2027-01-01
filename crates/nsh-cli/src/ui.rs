@@ -73,6 +73,12 @@ pub(crate) fn init(verbose: bool) {
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        // The terminal closed. `nohup` has it ignored, which stays.
+        let mut hangup: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut hangup);
+        if hangup.sa_sigaction != libc::SIG_IGN {
+            libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
+        }
     }
 }
 
@@ -94,7 +100,7 @@ static STOPPABLE: AtomicUsize = AtomicUsize::new(0);
 /// The signal that asked a [`Stoppable`] command to stop (0: none).
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Until dropped, Ctrl-C (SIGINT) and SIGTERM ask the command to stop
+/// Until dropped, Ctrl-C (SIGINT), SIGTERM and SIGHUP ask the command to stop
 /// ([`stop_requested`]) instead of ending the process, so that it undoes
 /// what it set up outside it on its way out (`nsh run`'s `adb reverse`);
 /// a second one ends the process. [`crate::main`] then ends it as the
@@ -575,12 +581,16 @@ pub(crate) fn done(message: impl Display) {
 }
 
 /// `message` with its first letter capitalized, as a line starts
-/// ("downloading nsh" → "Downloading nsh"); a line starting with a path,
-/// a code span or a number stays as it is.
+/// ("downloading nsh" → "Downloading nsh"); a line starting with a path or an
+/// app's id (a first word with a `.` or `/`), a code span or a number stays
+/// as it is.
 fn sentence(message: &str) -> String {
+    let word = message.split(' ').next().unwrap_or_default();
     let mut chars = message.chars();
     match chars.next() {
-        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        Some(first) if first.is_lowercase() && !word.contains(['.', '/']) => {
+            first.to_uppercase().chain(chars).collect()
+        }
         _ => message.to_owned(),
     }
 }
@@ -1118,6 +1128,13 @@ mod sentence_tests {
         );
         assert_eq!(super::sentence("Built app"), "Built app");
         assert_eq!(super::sentence("`nsh` added"), "`nsh` added");
+        for line in [
+            "cart.test.tsx › adds",
+            "native/src/lib.rs › adds",
+            "com.example.app 1.0 is on Flathub",
+        ] {
+            assert_eq!(super::sentence(line), line);
+        }
         assert_eq!(super::sentence(""), "");
     }
 }

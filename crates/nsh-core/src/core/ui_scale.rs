@@ -23,7 +23,8 @@ use super::{Core, Kind};
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
-    effects::{BoxShadow, Effects, Filter, Gradient},
+    desktop::{DesktopCommand, TitleBarOptions, WindowEvent},
+    effects::{BoxShadow, Effects, Filter, Gradient, GradientKind, GradientSize},
     geometry::{AbsoluteLength, Bounds, DefiniteLength, Edges, Points},
     mount::{InputConfig, MountItem, ScreenConfig, ScrollBehavior},
     ops::{Command, NodeId, SheetDetent},
@@ -44,6 +45,14 @@ pub(super) struct UiScaleState {
 }
 
 impl<M: TextEngine> Core<M> {
+    /// Once `stop` is set, the core typesets no more texts, so that a commit
+    /// under way ends sooner. What it lays out from then on is not to be
+    /// shown.
+    #[doc(hidden)]
+    pub fn set_stop_flag(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.text_engine.set_stop_flag(stop);
+    }
+
     /// Draws the surface `scale` times larger than the platform's points
     /// (1.0: as large), as a desktop app's interface zoom does: text,
     /// spacing, sizes, radii, borders, shadows, images and icons grow
@@ -75,6 +84,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.remount();
         self.keep_scrolled();
+        self.resend_window_lengths();
     }
 
     /// The UI scale ([`Core::set_ui_scale`]).
@@ -232,6 +242,17 @@ fn line(width: Points, s: f32, ratio: f32) -> Points {
 }
 
 /// `frame` times `s`, its edges on device pixels.
+/// The frame the platform gets for `frame` (the app's points) at the UI scale
+/// `s`, on a screen of `ratio` device pixels per point
+/// ([`Core::scale_mount`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn platform_frame(of: Bounds<Points>, s: f32, ratio: f32) -> Bounds<Points> {
+    if s == 1.0 {
+        return of;
+    }
+    frame(of, s, if ratio > 0.0 { ratio } else { s })
+}
+
 fn frame(frame: Bounds<Points>, s: f32, ratio: f32) -> Bounds<Points> {
     let left = aligned(frame.origin.x, s, ratio);
     let top = aligned(frame.origin.y, s, ratio);
@@ -309,6 +330,14 @@ fn filter(f: Filter, s: f32) -> Filter {
 
 fn gradient(g: &Gradient, s: f32) -> Gradient {
     let mut g = g.clone();
+    if let GradientKind::Radial {
+        size: GradientSize::Radii { x, y },
+        ..
+    } = &mut g.kind
+    {
+        *x = definite(*x, s);
+        *y = definite(*y, s);
+    }
     for stop in &mut g.stops {
         stop.position = stop.position.map(|p| definite(p, s));
     }
@@ -413,6 +442,7 @@ fn screen_config(config: &mut ScreenConfig, s: f32) {
 
 fn view_props(props: &mut crate::props::ViewProps, s: f32, ratio: f32) {
     props.hit_slop = edges(props.hit_slop, s);
+    props.selection_margins = (props.selection_margins.0 * s, props.selection_margins.1 * s);
     if let Some(anchor) = &mut props.overlay_anchor {
         // Root coordinates, rounded on device pixels like `MountItem::Frame` so
         // the gap between the overlay and its anchor stays in whole pixels.
@@ -442,14 +472,28 @@ fn command(command: &mut Command, s: f32) {
         Command::ScrollToIndex { view_offset, .. } => *view_offset *= s,
         Command::ZoomTo { center, .. } => *center = center.map(|c| c * s),
         Command::OpenEditMenu { bounds, .. } => *bounds *= s,
-        Command::Desktop(desktop) => {
-            // Window commands stay in the screen's points; a popup menu's
-            // anchor is in the surface's root coordinates.
-            if let crate::desktop::DesktopCommand::PopupMenu { at, .. } = desktop.as_mut() {
-                *at = at.map(|p| p * s);
-            }
-        }
+        Command::Desktop(desktop) => desktop_command(desktop, s),
         // The rest carry no lengths of the surface.
+        _ => {}
+    }
+}
+
+/// Converts what a window command measures of the surface: a popup menu's
+/// anchor, the bar the app draws in place of the title bar. The window's
+/// own frame (its bounds, its smallest and largest size, the size it fits
+/// to its content, [`Core::fit_window`]) is in the screen's points, as the
+/// displays are.
+pub(super) fn desktop_command(command: &mut DesktopCommand, s: f32) {
+    let bar = |bar: &mut Option<TitleBarOptions>| {
+        if let Some(bar) = bar {
+            bar.height = bar.height.map(|h| h * s);
+            bar.controls_offset = bar.controls_offset.map(|p| p * s);
+        }
+    };
+    match command {
+        DesktopCommand::PopupMenu { at, .. } => *at = at.map(|p| p * s),
+        DesktopCommand::OpenWindow(open) => bar(&mut open.options.attributes.title_bar),
+        DesktopCommand::SetAttributes(attributes) => bar(&mut attributes.title_bar),
         _ => {}
     }
 }
@@ -494,6 +538,8 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         M::Command { command: c, .. } => command(c, s),
         // Handled by `Core::scale_mount`, which knows the views' bindings.
         M::AnimationBindings { .. } | M::StickyCells { .. } | M::Animation(_) => {}
+        // How far one frame goes by another, both at the scale.
+        M::FrameFrom { .. } => {}
         // No lengths: ids, states, events, colors, sources, configs of
         // what the platform sizes itself, values of the app's own
         // components (a native component's props are the app's).
@@ -501,6 +547,7 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         | M::Create { .. }
         | M::TrackStates { .. }
         | M::ProjectStates { .. }
+        | M::Directions(_)
         | M::Insert { .. }
         | M::Remove { .. }
         | M::Delete { .. }
@@ -610,6 +657,13 @@ impl crate::ops::EventPayload {
                 point(&mut drag.position);
                 drag.size = drag.size / scale;
             }
+            // The room the window's buttons take in the app's own bar; the
+            // window's state is in the screen's points.
+            P::Window(event) => {
+                if let WindowEvent::TitleBar(area) = event.as_mut() {
+                    *area = area.map(|e| *e / scale);
+                }
+            }
             // Made by the core, in the app's points already.
             P::Layout(_) | P::TextLayout(_) => {}
             P::None
@@ -622,7 +676,6 @@ impl crate::ops::EventPayload {
             | P::Paste(_)
             | P::Picked { .. }
             | P::Audio { .. }
-            | P::Window(_)
             | P::FileRequest { .. }
             | P::CanvasImage { .. }
             | P::Native { .. }

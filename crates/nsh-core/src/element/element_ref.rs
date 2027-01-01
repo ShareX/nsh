@@ -22,14 +22,14 @@ use std::{
 };
 
 use super::{
-    Answer, Component, ReadSignal, cleanup,
+    Answer, Component, Listener, ReadSignal, cleanup, events,
     reactive::Kept,
     signal,
     task::{Action, Executor},
 };
 use crate::{
-    Command, EditAction, JsonValue, LayoutAnimation, LayoutTransition, ListScrollPosition,
-    Measurement, NodeId,
+    Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
+    ListScrollPosition, Measurement, MouseEvent, NodeId, WheelEvent,
     geometry::{Bounds, Percentage, Point, Points},
 };
 
@@ -423,6 +423,68 @@ impl ElementRef {
         rtl.read_only()
     }
 
+    /// The mouse's moves over the element carrying the ref, as
+    /// [`super::Interactive::on_mouse_move`], until the current owner is
+    /// disposed: for a component that needs them only in a passing state,
+    /// as the platform reports none the rest of the time. Does nothing
+    /// while no rendered element carries the ref.
+    #[doc(hidden)]
+    pub fn listen_mouse_move(&self, listener: impl Fn(&MouseEvent) + 'static) {
+        self.listen(
+            EventKind::MouseMove,
+            events::typed(listener.into(), events::mouse),
+        );
+    }
+
+    /// The scrolling of the scroll view or list carrying the ref, as
+    /// [`super::Scrollable::on_scroll`], for as long as
+    /// [`Self::listen_mouse_move`] listens.
+    #[doc(hidden)]
+    pub fn listen_scroll(&self, listener: impl Fn(&events::ScrollEvent) + 'static) {
+        self.listen(
+            EventKind::Scroll,
+            events::typed(listener.into(), events::scroll),
+        );
+    }
+
+    /// The wheel over the element carrying the ref, as
+    /// [`super::Interactive::on_wheel`], for as long as
+    /// [`Self::listen_mouse_move`] listens. On a scroll view or a list it
+    /// only observes: they scroll as ever.
+    #[doc(hidden)]
+    pub fn listen_wheel(&self, listener: impl Fn(&WheelEvent) + 'static) {
+        self.listen(
+            EventKind::Wheel,
+            events::typed(listener.into(), events::wheel),
+        );
+    }
+
+    /// `listener` hears `kind` on the element until the current owner is
+    /// disposed, after the element's own listeners.
+    fn listen(&self, kind: EventKind, listener: Listener<EventPayload>) {
+        let action = move |id: NodeId, on: bool| Action::Listen {
+            id,
+            kind,
+            listener: listener.clone(),
+            on,
+        };
+        let Some(target) = self.target() else {
+            return;
+        };
+        let Some(id) = self.reach(|node, executor| {
+            executor.act(action(node, true));
+            node
+        }) else {
+            return;
+        };
+        let executor = target.0.executor.clone();
+        cleanup(move || {
+            if let Some(executor) = executor.upgrade() {
+                executor.act(action(id, false));
+            }
+        });
+    }
+
     /// What an element carrying the ref holds; `None` once its owner is
     /// gone.
     pub(crate) fn target(&self) -> Option<RefTarget> {
@@ -560,7 +622,8 @@ impl ElementRef {
     /// moves in the next commit: its own and its subtree's, its siblings'
     /// and those of its ancestors' siblings, which its size pushes along
     /// (and the content of those that change size). The commit's other
-    /// frames change at once, as do its insertions and removals: a region
+    /// frames change at once, as do its insertions and removals and what
+    /// comes back into the tree with them: a region
     /// that grows (a reveal) springs, while a list updating in the same
     /// commit elsewhere does not. [`super::animate_layout`] animates the
     /// whole commit instead, and wins when both are asked for.
@@ -760,7 +823,8 @@ impl ElementRef {
     /// Loads `load.src` in a web view with `load.headers` on the document
     /// request only (not its subresources, later navigations or reloads),
     /// as an `Authorization` header for a signed-in page. Its host must be
-    /// one the `webview` capability allows.
+    /// one the `webview` capability allows, or it a page of a scheme the
+    /// web view serves ([`WebView::url_scheme`](crate::element::WebView::url_scheme)).
     pub fn load(&self, load: crate::WebLoad) {
         self.send(Command::Load(load));
     }

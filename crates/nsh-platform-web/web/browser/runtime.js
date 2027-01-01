@@ -261,16 +261,16 @@ export function createBrowserHost(player) {
         const reactive = createReactive(call, active, values);
         const dom = createDom(call, values, reactive, active, requestPump);
         dom.setBase(player.baseURL);
-        const hot = app.hot = createHot(reactive, report);
+        const hot = app.hot = createHot(reactive, report, { takeHotUpdates: () => call(411, []), hotUpdate: () => call(412, []) });
         dom.setHot(hot);
-        const env = createEnvironment(reactive, call, dom);
+        const env = createEnvironment(reactive, call, dom, requestPump);
         dom.setPlatform(env.api.platform);
         const gestures = createGestures(call, values, reactive, dom, active, requestPump);
         dom.setTouches(gestures);
         dom.rt.setup = env.setup;
-        const i18n = createI18n(reactive, call, env);
+        const i18n = createI18n(reactive, call, env, requestPump);
         dom.rt.i18n = i18n.setup;
-        dom.rt.font = (uri, family) => call(404, [uri, family]);
+        dom.rt.font = (uri, family) => { const name = call(404, [uri, family]); requestPump(); return name; };
         stopped.push(() => dom.dispose(), () => modules?.dispose(), () => host?.dispose(), () => animation?.dispose(), () => player.wasm.nsh_stop(), () => player.wasm.nsh_browser_dispose());
         const event = (name, args) => {
           if (!active()) return;
@@ -282,6 +282,7 @@ export function createBrowserHost(player) {
             case "reply": modules?.reply(...args); break;
             case "component": components.component(...args); break;
             case "children": components.children(...args); break;
+            case "typed": components.typed(...args); break;
             case "render": components.render(...args); break;
             case "unrender": components.unrender(...args); break;
             case "environment": env.update(args[0]); break;
@@ -313,7 +314,7 @@ export function createBrowserHost(player) {
         scope.installFetch(realm, call, { active, wake: requestPump, network, base: player.siteBase });
         lists = createLists(call, values, reactive, dom, active, requestPump);
         dom.rt.list = lists.render;
-        components = createComponents(call, values, reactive, dom);
+        components = createComponents(call, values, reactive, dom, requestPump);
         modules = createModules(call, values, active, requestPump, components.make);
         // A UI set a later gate registers fills this namespace in place.
         for (const specifier of Object.keys(nativeExports)) if (!modules.exports.has(specifier)) modules.exports.set(specifier, Object.create(null));
@@ -389,7 +390,9 @@ export function createBrowserHost(player) {
         // modules are rewritten to name what the map would give.
         let rewriter = null;
         if (!linked && !frame) {
-          rewriter = createModuleRewriter(map, new Set(urls), "__nsh_page_import", { owned: urls });
+          // The app's own source (`runSource`, in `owned`) is rewritten too.
+          const facades = new Set(urls.slice(owned.length));
+          rewriter = createModuleRewriter(map, facades, "__nsh_page_import", { owned: urls });
           Object.defineProperty(realm, "__nsh_page_import", { value: (base, specifier) => rewriter.import(base, specifier), configurable: true });
           stopped.push(() => { delete realm.__nsh_page_import; });
         } else if (!linked) addImportMap(doc, { imports: map });

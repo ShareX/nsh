@@ -96,6 +96,10 @@ mount(() => (
 
 编辑器框变矮时（软件键盘顶起页面、窗口被缩小等），如果光标之前就在可视区域内，编辑器会滚动以保持光标可见，像多行 `Input` 一样；光标本来就在视野之外（用户滚去了别处）时，尺寸变化不会把视图拉回光标。
 
+### 鼠标选区
+
+在桌面端，双击一个词，第二次按下鼠标时不要松开，直接拖动就能按整词选择。三击后按住拖动可以按整段选择。反向拖过起点时，最初选中的词或段落仍会保留在选区内。
+
 ### 触摸选区
 
 在 iOS 和 Android 上，编辑器像平台自己的文本视图一样选择文本。长按选中手指下的词，之后移动手指按整词扩展选区；在空白处长按则放置光标。双击选中一个词，三击选中整段。触摸产生的选区两端各有一个手柄（`selectionHandle`，主题 `primary` 色的圆点；在 iOS 上圆点连着一条同色的竖线，沿那一端所在的行），手指拖动手柄即可移动那一端。手指抬起时，系统编辑菜单在选区上方打开，提供剪切、拷贝、粘贴和全选；点按选区会再次打开它，点按光标则打开粘贴和全选。菜单只提供适用的操作：全部选中后不再提供全选，只读编辑器只提供拷贝和全选。每个操作都是编辑器的事务，因此工具栏的 `isActive` 跟随选区，`toggleMark` 作用于它，撤销可以撤回剪切或粘贴。在 iOS 17 及更高版本上，键盘的触控板（按住空格键，或在 iPad 的键盘上用两指）像在文本视图中一样移动光标：沿着一行移动，也能移到上一行或下一行，并滚动以让光标保持可见。点按、键盘、输入法和鼠标的选择方式不变。
@@ -210,7 +214,17 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
+中日韩文字旁的 Markdown 与 [`TextView`](./text-view.md#文档内容) 的读法一致。`**注意：**请看` 会加粗到冒号为止，导出后再导入仍是粗体。`https://example.com。下一句` 只链接 `https://example.com`。删除线使用双波浪线（`~~旧价~~`）。单个波浪线按原样显示，例如 `1~3天`。
+
 粗体和斜体可以从同一处开始，在不同位置结束。例如，`**_重要_：请保存**` 导出为 Markdown 再导入后，整句仍为粗体，只有“重要”两个字同时为斜体。
+
+导出 Markdown 时，文字首尾的 Unicode 空格会移到粗体、斜体和删除线标记外。例如，`**&#160;计划**` 会导出为一个不换行空格，后面紧跟 `**计划**`。
+
+粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
+
+同一段中的空行也会保留。例如，`**计划&#10;&#10;下一步**` 导出为 Markdown 再导入后仍是一个段落，两行文字都保持粗体，中间保留一个空行。
+
+选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
 
 导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
 链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
@@ -241,7 +255,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 
 ## 命令
 
-命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。
+命令是一个值：`toggleMark("bold")` 创建一个对象，应用可以保存它、绑定到按键、传给编辑器。`editor.run(command)` 运行它并返回是否生效；`editor.can(command)` 只询问而不做任何修改，工具栏用它决定按钮是否可用。修改被拒绝时（例如超出[字数上限](#链接字数统计与建议)），`run` 和 `insertContent` 也返回 `false`。设置了 `dispatchTransaction` 时，即使处理函数丢弃了修改，它们也返回 `true`。`editor.isActive(name, attrs?)` 判断某个标记或节点在选区处是否生效（`isActive("heading", { level: 2 })`）。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -252,7 +266,7 @@ RichEditor 会将链接文字、图片替代文字、地址和标题中的回车
 | `wrapInList(name, attrs?)` | 用列表包裹选中的块 |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | 拆分、缩进或减少缩进列表项 |
 | `undo()` / `redo()` | 撤销或重做修改（需要 `history()`） |
-| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择 |
+| `selectAll()`、`setTextSelection(anchor, head?)`、`setNodeSelection(pos)` | 选择。`setTextSelection` 的两端超出文档时，取文字的开头或末尾 |
 | `insertText(text)`、`insertContent(content, format?)` | 在选区处插入文字或内容 |
 | `setNodeAttribute(pos, attr, value)` | 设置某位置节点的属性，作为一次可撤销的修改 |
 | `command(name)` | 按名称取无参数的命令：`"splitBlock"`、`"joinBackward"`、`"exitCode"`、`"newlineInCode"`、`"selectParentNode"`…… |
@@ -274,7 +288,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `revision` | 状态已应用的事务数 |
 | `isEmpty`、`undoDepth`、`redoDepth`、`composing` | 界面显示的编辑器信息 |
 | `setContent(content, format?)` | 替换文档，作为一次可撤销的修改 |
-| `insertContent(content, format?)` | 在选区处插入内容 |
+| `insertContent(content, format?)` | 在选区处插入内容，返回是否插入 |
 | `pasteHTML(html)`、`pasteText(text)` | 像粘贴一样把 HTML 或纯文本放到选区处；返回是否粘贴了内容 |
 | `getJSON()`、`getHTML()`、`getMarkdown()`、`getText()`、`textBetween(from?, to?, separator?)` | 某种格式的文档 |
 | `dispatch(tr)` | 应用以 JSON 给出的事务（其步骤基于当前文档） |
@@ -306,7 +320,9 @@ editor.run(command("toggleHeading", { level: 2 }));
 editor.run(command("toggleBold"));
 ```
 
-`StarterKit` 包含 `Document`、`Paragraph`、文本节点、`Heading`、`Blockquote`、`BulletList`、`OrderedList`、`ListItem`、`TaskList`、`TaskItem`、`CodeBlock`、`CodeBlockHighlight`、`HardBreak`、`HorizontalRule`、`RichImage`（Tiptap 的 `Image`）、`Bold`、`Italic`、`Strike`、`Code`、`Underline`、`RichLink`（Tiptap 的 `Link`）、`Highlight`、`Subscript`、`Superscript`、`RichTextStyle`（Tiptap 的 `TextStyle`）、`TextAlign`、`History`、`TrailingNode`、`Typography` 和 `ListKeymap`。以某个扩展命名的选项设为 `false` 即不包含它，设为对象则配置它（`heading: { levels }`、`history: { depth }`、`textAlign: { types }`、`codeBlock: { enableTabIndentation }`）。每个类的 `configure(options)` 与 `extend({...})` 生成 `RichExtension`，它有 `name`、`type`、`priority` 和 `options`。每个编辑器还带有核心键位（Enter、Backspace、Delete、全选）。
+`StarterKit` 包含 `Document`、`Paragraph`、文本节点、`Heading`、`Blockquote`、`BulletList`、`OrderedList`、`ListItem`、`TaskList`、`TaskItem`、`CodeBlock`、`CodeBlockHighlight`、`HardBreak`、`HorizontalRule`、`RichImage`（Tiptap 的 `Image`）、`Bold`、`Italic`、`Strike`、`Code`、`Underline`、`RichLink`（Tiptap 的 `Link`）、`Highlight`、`Subscript`、`Superscript`、`RichTextStyle`（Tiptap 的 `TextStyle`）、`TextAlign`、`History`、`TrailingNode`、`Typography` 和 `ListKeymap`。以某个扩展命名的选项设为 `false` 即不包含它，设为对象则配置它（`heading: { levels }`、`history: { depth }`、`textAlign: { types }`、`codeBlock: { enableTabIndentation }`、`image: { inline }`）。每个类的 `configure(options)` 与 `extend({...})` 生成 `RichExtension`，它有 `name`、`type`、`priority` 和 `options`。每个编辑器还带有核心键位（Enter、Backspace、Delete、全选）。
+
+图片是块，与 Tiptap 相同：`<p>a</p><img src="a.png"><p>b</p>` 里的图片留在两个段落之间。JSON、HTML 和 Markdown 里写在段落中间的图片会把段落分开，读成图片前的文字、图片和图片后的文字；带链接的图片会失去链接。图片的 `width` 和 `height` 从 HTML 读入，`getHTML()` 也会写出。`RichImage.configure({ inline: true })` 或 `StarterKit.configure({ image: { inline: true } })` 让图片和周围的文字在同一段里。Rust 里是 `kit::image().configure(json!({ "inline": true }))`。
 
 写明语言的代码块（` ```rust `、`toggleCodeBlock({ language: "rust" })`）会按 `TextView` 给围栏代码着色的方式着色，语法库和配色都相同：这由 `CodeBlockHighlight` 负责，相当于 Tiptap 的 `CodeBlockLowlight`，只是不用传入高亮器。`StarterKit.configure({ codeBlockHighlight: false })` 让代码不着色。在长代码块里打字不用等着色：颜色在引擎线程之外算出，稍后显示。Web 上语法库在第一次需要时从页面下载一次，与 `TextView` 共用，不在首屏下载里。没有开启平台的 feature `highlight` 时，代码不着色。代码块的 `language` 认得 highlight.js 和 lowlight 用的语言名（`objectivec`、`plist`、`shellsession` 等），整段围栏信息按第一个词取语言（`ts title="a.ts"`、`rust,ignore`），从其他编辑器迁移来的文档也能保持着色。
 
@@ -322,7 +338,7 @@ options.detect_language = Some(Arc::new(|code: &str| {
 let highlight = kit::code_block_highlight_with(options);
 ```
 
-每个扩展都加入 Tiptap 的命令，由 `command(name, args)` 运行：`toggleBold`、`setItalic`、`unsetStrike`、`toggleHeading({ level })`、`setParagraph`、`toggleBlockquote`、`toggleBulletList`、`toggleOrderedList`、`toggleTaskList`、`toggleCodeBlock({ language })`、`setHardBreak`、`setHorizontalRule`、`setImage({ src })`、`toggleHighlight({ color })`、`setTextAlign("center")`、`unsetTextAlign`，以及下文的链接、字数统计与建议命令。图片的 `src` 与 `Image` 接受的相同（URL、文件路径或 `file:` URL、`data:` URI）；不设 `width` 和 `height` 时按原始尺寸显示，只设其一时按该边和图片的宽高比显示。
+每个扩展都加入 Tiptap 的命令，由 `command(name, args)` 运行：`toggleBold`、`setItalic`、`unsetStrike`、`toggleHeading({ level })`、`setParagraph`、`toggleBlockquote`、`toggleBulletList`、`toggleOrderedList`、`toggleTaskList`、`toggleCodeBlock({ language })`、`setHardBreak`、`setHorizontalRule`、`setImage({ src })`、`toggleHighlight({ color })`、`setTextAlign("center")`、`unsetTextAlign`，以及下文的链接、字数统计与建议命令。图片的 `src` 与 `Image` 接受的相同（URL、文件路径或 `file:` URL、`data:` URI）；不设 `width` 和 `height` 时按原始尺寸显示，只设其一时按该边和图片的宽高比显示。`classes.nodes.image` 限制了它的大小时（`"max-h-24"`、`"max-w-40"`），图片按宽高比缩小到放得下。
 
 列表切换作用于整个列表，如同文字处理软件的列表按钮：在项目符号列表中执行 `toggleOrderedList` 会把它的每一层（包括嵌套列表）都改为编号列表，而列表自身的切换会把选中的块从它们所在的每一层列表中移出。
 
@@ -428,8 +444,80 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
-- `editor.setDecorations(key, decorations)`：视图绘制在文档之上、不改变文档的行内属性、节点属性和小部件。它们随每次修改移动，直到再次设置。
-- `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
+- `editor.setDecorations(key, decorations)`：给行内文字或节点设置样式、隐藏文字，或绘制[文字里的组件](#components-in-the-text)，都不改变文档。装饰会随编辑移动，直到再次设置。属性有 `class`，以及与 ProseMirror 一样的 `style`：写成 CSS 声明（`"color: #f00; font-size: 20px"`），可用元素 `style` 支持的属性，并覆盖类名。
+- `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。两者都可以读取编辑器（`editor.selection`、`editor.getJSON()`……），在它们返回之前，读到的是事务应用前的状态。要修改编辑器，请从 `appendTransaction` 返回事务：在这两个钩子里直接修改编辑器会被拒绝（`run`、`insertContent`、`pasteText` 和 `pasteHTML` 返回 `false`，`dispatch`、`setContent` 和 `setDecorations` 抛出错误）。`on("revision", …)` 收到每次修改，包括输入。
+
+#### 隐藏文字，保留原文
+
+用行内装饰可以隐藏纯文本里的 Markdown 标记。下面的编辑器只显示 `Plan`，星号不占空间。`editor.getText()` 仍然返回 `**Plan**`。
+
+```tsx
+import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
+
+const editor = createRichEditor({
+  content: "**Plan**",
+  plugins: [starterKit(), new RichEditorPlugin("syntax")],
+});
+editor.setDecorations("syntax", [
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
+]);
+```
+
+把 `display: none` 写在 `attrs.style` 里。只设置 `attrs.class` 无法隐藏文字。图片、提及等行内叶子节点仍然可见。
+
+第一段文字从位置 1 开始，隐藏范围包含 `from`，不包含 `to`。位置按 UTF-16 码元计数，范围的两端都要落在字符边界上。
+调用 `editor.setDecorations("syntax", [])` 即可重新显示星号。
+
+左右方向键会跳过隐藏的字符。在上例的开头按一次右方向键，光标就移到 `P` 后面。默认情况下，在隐藏范围两端输入的文字仍然可见。
+没有选区时，Backspace 和 Delete 会跳过标记，删除对应方向的可见字符。在开头按 Delete 会删掉 `P`，文档变成 `**lan**`；在 `P` 前按 Backspace 会保留前面的两个星号。
+
+即使段首或段尾有隐藏标记，按 Backspace 或 Delete 也能合并相邻段落，标记会保留。
+用 Ctrl+Backspace 或 Ctrl+Delete 按词删除时（macOS 上把 Ctrl 换成 Option），删除范围内的隐藏标记也会一起删掉。
+
+#### 文字里的组件
+
+`kind: "view"` 的装饰在 `from` 所在的那一行里绘制一个组件：标题后的引用数、行尾的运行按钮、图片链接的预览。它不属于文档，因此不会被复制、保存，也不进入撤销记录。属于文档的内容请用[节点视图](#node-views)。
+
+```tsx
+import { Text } from "nsh";
+import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
+
+function ReferenceCount(props: RichDecorationViewProps) {
+  return (
+    <Button class="rounded bg-accent px-2" onPress={() => showReferences(props.getPos())}>
+      <Text class="text-xs">3 references</Text>
+    </Button>
+  );
+}
+
+const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
+
+editor.setDecorations("references", [
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "references-plan", class: "pl-2" } },
+]);
+```
+
+- 组件得到 `editor` 和 `getPos()`：它现在的位置，消失后为 `null`。
+- `side` 决定在同一位置插入的内容放在哪边：为负时在组件之后，否则在组件之前。
+- `from` 要在一块文字之内：放在两个块之间时什么都不画。
+- 删除组件所在一侧的字符会一并移除组件，撤销也不会恢复；需要时请重新设置装饰。
+- `spec.key`（字符串或数字）是组件在多次调用之间的标识。在同一块文字里用相同的 key 再次设置时，已显示的组件连同状态和 `spec.class` 原样保留；没有 key 就重新创建。需要显示别的内容时，在组件里读取 signal，或者换一个 key。一个编辑器的所有插件共用这些 key，所以请以插件自己的 key 开头，例如 `references-plan`。
+- `spec.class` 是组件外层盒子的样式。
+
+屏幕阅读器读的是文档的文字，不读画在其中的组件：按钮能做的事，在菜单等其他地方也要提供。
+
+在 Rust 中，插件的 `decorations` 返回 `Decoration::view(pos, side, render)`：
+
+```rust
+Decoration::view(pos, 1, |cx| {
+    let get_pos = cx.get_pos();
+    button()
+        .on_press(move || show_references(get_pos()))
+        .child(text("3 references"))
+})
+.with_spec([("key".to_owned(), json!("references-plan"))].into())
+```
 
 #### 粘贴
 
@@ -447,7 +535,7 @@ const paste = new RichEditorPlugin("paste")
 ```
 
 - `transformPasted(slice)` 在内容插入前修改它，各插件依次运行。内容是 `RichSliceJSON`（`{ content, openStart, openEnd }`），优先按 schema 的规则从剪贴板的 HTML 解析，没有 HTML 时从纯文本解析。
-- `handlePaste(slice, clipboard)` 返回 `true` 表示应用已经处理了这次粘贴，编辑器不再插入内容。`clipboard` 是 `{ text, html }`，即剪贴板里的内容。应用如果要按自己的方式读取 Word 或 Google Docs 的 HTML、Markdown 或链接，就自己插入结果（`editor.run(insertContent(...))`）并返回 `true`。
+- `handlePaste(slice, clipboard)` 返回 `true` 表示应用已经处理了这次粘贴，编辑器不再插入内容。`clipboard` 是 `{ text, html }`，即剪贴板里的内容。应用如果要按自己的方式读取 Word 或 Google Docs 的 HTML、Markdown 或链接，就自己插入结果（`editor.run(insertContent(...))`）并返回 `true`。没有可插入内容的粘贴也会调用它：此时 `slice` 没有 `content`，`transformPasted` 不会运行。剪贴板里只有图片时，有些终端会发送这样的粘贴，`text` 和 `html` 都为空。
 
 应用自己清洗剪贴板里的 HTML（Word 的列表、Google Docs 的外壳、转成 HTML 的 Markdown）时，用 `editor.pasteHTML(html)`
 把结果接着粘贴进去并返回 `true`；纯文本用 `editor.pasteText(text)`。它们就是 ProseMirror 的 `pasteHTML` 和 `pasteText`：
@@ -584,6 +672,8 @@ editor.run(insertContent({
 三个节点，和 Tiptap 的 Details 一样：`details` 里先是 `detailsSummary`（标题行，行内内容就地编辑，标记和撤销都和普通文本一样），再是 `detailsContent`（它收起的块，一个 `<div>`）。
 
 `open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
+
+启用 `Details` 时，Markdown 导入和导出会保留折叠块：写成 `<details>` 或 `<details open>`，加上一行的 `<summary>` HTML 元素和 Markdown 正文，`TextView` 也会照常渲染。在视图中展开或收起不会改动文档的 `open` 属性，因此 `getMarkdown()` 导出的仍是初始展开状态。摘要中的行内格式和转义字符会保留，换行会写成 `&#13;` 和 `&#10;`。未闭合的 `<details>`、孤立的 `</details>`，以及未启用 `Details` 的 schema 会将其保留为普通文字。
 
 ## 表格
 

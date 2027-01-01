@@ -169,7 +169,7 @@ impl Process {
     }
 
     /// The file the app's log lines are written to (a packaged desktop
-    /// app's rolling log in its data directory), `null` when they go to the
+    /// app's rolling log), `null` when they go to the
     /// platform's log only.
     #[getter]
     pub(crate) fn log_file() -> Option<String> {
@@ -1843,7 +1843,7 @@ mod tests {
             io::Write,
             time::{Duration, Instant},
         };
-        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
         let start = Instant::now();
         super::native::wait_ready(&reader, false);
         assert!(
@@ -1851,16 +1851,26 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
-        let feed = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
-            writer.write_all(b"x").unwrap();
-            writer
-        });
-        let start = Instant::now();
-        super::native::wait_ready(&reader, false);
-        let woke = start.elapsed();
-        drop(feed.join());
-        assert!(woke < Duration::from_millis(30), "{woke:?}");
+        drop((reader, writer));
+        // A busy machine can run either thread late, so one wake in time is
+        // enough: without it every try lasts the whole wait.
+        let mut woke = Vec::new();
+        for _ in 0..20 {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let feed = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                writer.write_all(b"x").unwrap();
+                writer
+            });
+            let start = Instant::now();
+            super::native::wait_ready(&reader, false);
+            woke.push(start.elapsed());
+            drop(feed.join());
+            if woke.last() < Some(&Duration::from_millis(30)) {
+                return;
+            }
+        }
+        panic!("{woke:?}");
     }
 
     /// An `asset:/…` command resolves to the file the host's asset

@@ -34,8 +34,9 @@ dismiss a lock screen that takes no credential; one with a PIN, pattern or passw
 stops at once and says so, `nsh run` warns). For a Rust app, `nsh`
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
-forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as
-you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
+forwards the dev server's port with `adb reverse`, so it works over USB without a shared network. Host-process
+runtimes such as `apksim` (`droidsim`, connected via `adbd`) share `127.0.0.1` directly, so they skip the forward.
+The app updates as you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
 `name` and Android `icon` in the launcher; a new name or icon rebuilds it
 ([Development hosts](./dev-server-and-debugging.md#nsh-run)).
 
@@ -58,9 +59,21 @@ keystore. Signing for release and icons: [Packaging](./packaging.md#android).
 
 NSH builds `libnsh.so` with 16 KB ELF alignment. A release APK compresses its native libraries, which Android extracts
 when it installs the app; development APKs and App Bundles keep them uncompressed on 16 KB ZIP boundaries.
-A release APK carries `libnsh.so` without its symbol tables and debug info. The complete library sits next to the
-runtime in `symbols/<abi>/libnsh.so` (a Rust app's in `.nsh/rust/android-rust-release/symbols/<abi>/`): give it to
-`ndk-stack` or upload it to Play Console as native debug symbols to read native crash stacks.
+
+A TSX app's `libnsh.so` has only the parts of `nsh/base` the app imports. `nsh package` links nsh's release library
+again from its prebuilt objects, the `android-link-kit` [component](./installation.md#components), and leaves out the
+other parts. This takes seconds and needs neither Rust nor the NDK; the first package downloads the component. If the
+link fails, the app gets the prebuilt library, with every part.
+
+A release APK carries `libnsh.so` without its symbol tables and debug info. To read native crash stacks, give the
+complete library to `ndk-stack` or upload it to Play Console as native debug symbols:
+
+| App | Complete library |
+|---|---|
+| TSX | `.nsh/android/symbols/<abi>/libnsh.so` |
+| TSX, with the prebuilt library | `runtime/android/release/symbols/<abi>/libnsh.so` of nsh, from the `android-symbols` component |
+| TSX with Rust crates | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
+| Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
 ## Upload to Google Play
 
@@ -234,7 +247,8 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | Method | Description |
 |---|---|
 | `NshView(Context context)`, `NshView(Context context, boolean trace)` | Creates an empty view. `trace` logs the time of every commit. |
-| `setErrorListener(ErrorListener listener)` | Receives fatal app errors (load failures, uncaught JS exceptions, a VM stopped by a limit) on the UI thread. They are always logged. |
+| `setErrorListener(ErrorListener listener)` | Receives the app's errors as text (load failures, uncaught JS exceptions, a VM stopped by a limit) on the UI thread. They are always logged. |
+| `setAppErrorListener(AppErrorListener listener)` | Receives the same errors with their parts, as an `NshAppError`: `kind` (`LOAD`, `UNCAUGHT`, `STOPPED`, `HOT_UPDATE`, `ASSET`), `message`, `stack` (`null` without one) and `isFatal()`, true when the app did not start or was stopped. An app that threw an uncaught exception keeps running. Load another build from it: `nsh.setAppErrorListener(error -> { if (error.isFatal()) showFallback(); })`. With `setErrorListener` set too, both are called. |
 | `setLimits(int memoryMb, int stackKb, int loadMs, int callMs, int maxNodes)` | VM limits of the apps loaded next; 0 keeps a default. |
 | `setGrantedCapabilities(String json)` | The most the apps loaded next may do, as JSON in the form of `nsh.json`'s `capabilities`; `null` grants what each app declares. Returns `false` (and is ignored) for an invalid grant. |
 | `setLocale(Locale locale)` | The app's language and region in place of the user's: `Intl`, `locale()` and the components follow it at once, and the apps loaded later start in it. `null` follows the system's. |
@@ -246,7 +260,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setStorageDirectory(File dir)` | Where the apps loaded next keep their [storage](../modules/nsh.md#storage); `null`: `files/nsh/<app id>` in the app's private directory, by the app's own id. |
 | `setCacheOptions(NshCacheOptions options)` | Where the apps loaded next keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps. Build one with `NshCacheOptions.builder()`: `location(File)`, `systemLocation()` (the default: `nsh` in the cache directory, each app in `<app id>`) or `noDiskCache()`; `imagesMaxMegabytes(int)` (256 by default) or `imagesOff()`. |
 | `loadAssetBundle(String dir)` | Runs `dir/bundle.nshc` from the APK's assets; app assets come from `dir/assets/`. Returns `false` if it cannot be read (also reported to the error listener). When `dir/assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to the error listener and not run again. |
-| `loadBundleFile(File file)` | Runs a `bundle.js` file; assets come from `assets/` next to it. Refuses `.nshc` files. |
+| `loadBundleFile(File file)` | Runs a `bundle.js` file; assets come from `assets/` next to it. Refuses `.nshc` files. The file runs as it is and takes no updates through `nsh/updater`. |
 | `runPackage(NshPackage pkg)` | Runs a verified signed package, replacing the running app. A package runs once. |
 | `registerComponent(String name, NshComponent.Factory factory)` | Registers a [native component](./native-components.md). |
 | `watchScroll(String nativeId, ScrollWatcher watcher)` | Follows and drives the app's `<Scroll>` with that `nativeID` from the UI thread, in the frame of the scroll ([Following a scroll view](#following-a-scroll-view)); `null` stops watching. |
@@ -521,8 +535,8 @@ meaning: links (`ACTION_VIEW`, which reach `onLink`), shares and the system's ot
 task opened again from Recents. Each intent is handed over once, so an activity recreated with it does not report it
 again. The handler runs on the UI thread, and `set_foreign_handler` panics elsewhere. There is one handler, so the
 app's crate owns it and passes presses on to the modules it uses; a later call replaces it. An app that embeds
-`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate` and `onNewIntent`, which
-hands these presses over too.
+`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate`, when `savedInstanceState`
+is `null`, and in `onNewIntent`, which hands these presses over too.
 
 ## Limits
 
@@ -593,7 +607,8 @@ Run `nsh dev App.tsx` on your computer. For an emulator or a USB device, forward
 adb reverse tcp:8790 tcp:8790
 ```
 
-Otherwise use the LAN address `nsh dev` prints. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
+Otherwise use the LAN address `nsh dev --server-only` prints, with its token (`ws://192.168.1.20:8790/ws?token=…`),
+which stays the same for the app. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
 declares `android:usesCleartextTraffic="true"`, which the manifest merger applies to the app (a network security
 config of the app may override it). The release `nsh.aar` does not.
 
@@ -614,18 +629,25 @@ config of the app may override it). The release `nsh.aar` does not.
 - **Safe area.** The view reports as insets only the parts of the system bars and the keyboard that overlap it, so an
   `NshView` below a toolbar gets no top inset. For edge-to-edge content, draw behind the system bars and let the app use
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
+- **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
+  app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
+- **The status bar after the app.** The host has its own status bar back once `destroy()` returns, or once an app that
+  sets none runs in the view. To set another one as you remove the view, do it after `destroy()`.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` follows the new size, color scheme, font scale, display density and layout direction itself; the app keeps
-  its state. Scroll positions are restored in logical coordinates within the new content bounds. Sticky views and
-  open modal windows follow the new density too.
+  `NshView` follows the new size, color scheme, font scale, bold text setting, display density and layout direction
+  itself; the app keeps its state. `fontWeightAdjustment` (the bold text setting) needs `compileSdk` 31 or later; leave
+  it out with an earlier one. Scroll positions are restored in logical coordinates within the new content bounds.
+  Sticky views and open modal windows follow the new density too.
+- **Screenshots.** Where the window the view is in has `FLAG_SECURE`, the dialogs and alerts the app opens over it are
+  kept out of screenshots, recordings and Recents too. They take the flag as they open: set it before.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.
 
 ## See also

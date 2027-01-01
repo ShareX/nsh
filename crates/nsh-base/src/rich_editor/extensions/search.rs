@@ -757,13 +757,13 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
         let found = if forward {
             let start = selection.to().max(from);
             search.query.find_next(doc, start, to).or_else(|| {
-                let end = selection.from().clamp(from, to);
+                let end = selection.from().min(to);
                 wrap.then(|| search.query.find_next(doc, from, end))?
             })
         } else {
             let end = selection.from().min(to);
             search.query.find_prev(doc, end, from).or_else(|| {
-                let start = selection.to().clamp(from, to);
+                let start = selection.to().max(from);
                 wrap.then(|| search.query.find_prev(doc, to, start))?
             })
         };
@@ -776,7 +776,11 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
 /// The match the selection is exactly on.
 fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchResult> {
     let selection = state.selection();
-    if selection.empty() {
+    if selection.empty()
+        || search
+            .range
+            .is_some_and(|(from, to)| selection.from() < from || selection.to() > to)
+    {
         return None;
     }
     search
@@ -1151,6 +1155,32 @@ mod tests {
     }
 
     #[test]
+    fn replacements_stay_inside_the_search_range() {
+        let mut s = state(&["cat cat cat"], SearchOptions::default());
+        let query = SearchQuery::new("cat").replace("dog");
+        set(&mut s, query.clone(), None);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (1, 4));
+
+        // Narrow the search without moving the selection.
+        set(&mut s, query.clone(), Some((5, 8)));
+        assert!(!run(&mut s, &*replace_current()));
+        assert!(run(&mut s, &*replace_next_no_wrap()));
+        assert_eq!((text(&s), selected(&s)), ("cat cat cat".into(), (5, 8)));
+
+        // A partial match at either edge is outside the range too.
+        for range in [(6, 8), (5, 7), (1, 4)] {
+            set(&mut s, query.clone(), Some(range));
+            assert!(!run(&mut s, &*replace_current()));
+            assert!(!run(&mut s, &*replace_next_no_wrap()));
+        }
+        assert!(run(&mut s, &*replace_next()));
+        assert_eq!((text(&s), selected(&s)), ("cat cat cat".into(), (1, 4)));
+        assert!(run(&mut s, &*replace_current()));
+        assert_eq!(text(&s), "dog cat cat");
+    }
+
+    #[test]
     fn replace_next_no_wrap_stops_at_the_end() {
         let mut s = state(&["cat cat"], SearchOptions::default());
         set(&mut s, SearchQuery::new("cat").replace("dog"), None);
@@ -1293,6 +1323,34 @@ mod tests {
         assert_same_as_full_search(&s);
         assert!(run(&mut s, &undo));
         assert_same_as_full_search(&s);
+    }
+
+    #[test]
+    fn an_inverted_range_finds_nothing() {
+        let options = SearchOptions {
+            initial_query: Some(SearchQuery::new("ab")),
+            initial_range: Some((5, 2)),
+            ..Default::default()
+        };
+        let mut s = state(&["ab ab ab"], options);
+        for command in [
+            find_next(),
+            find_next_no_wrap(),
+            find_prev(),
+            find_prev_no_wrap(),
+            replace_next(),
+            replace_current(),
+            replace_all(),
+        ] {
+            assert!(!run(&mut s, &*command));
+        }
+        // The right way around, wrapping stays in the range.
+        set(&mut s, SearchQuery::new("ab"), Some((3, 9)));
+        select(&mut s, 9);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (4, 6));
+        assert!(run(&mut s, &*find_prev()));
+        assert_eq!(selected(&s), (7, 9));
     }
 
     #[test]

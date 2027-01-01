@@ -4,12 +4,14 @@
 //! status bar of pages and dialogs and the environment (`env()` paddings
 //! and margins of the safe area and the keyboard).
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventPayload, KeyboardAppearance, KeyboardType,
-    MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size, StatusBarStyle, geometry::px,
+    MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size, StatusBarStyle,
+    geometry::px,
+    keymap::{KeyMatch, Keymap, Keystroke},
 };
 use nsh_engine::{Bundle, Edges, Engine, EngineConfig, Environment};
 
@@ -33,15 +35,14 @@ pub(crate) fn start_with(
     config: Option<&str>,
 ) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
-    (
-        Engine::start(
-            app_config(app, environment, capabilities, config),
-            || ApproxTextEngine,
-            ChannelSink(tx),
-        )
-        .unwrap(),
-        rx,
+    let engine = Engine::start(
+        app_config(app, environment, capabilities, config),
+        || ApproxTextEngine,
+        ChannelSink(tx),
     )
+    .unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// The engine's configuration of [`start_with`]'s app.
@@ -728,6 +729,34 @@ fn a_components_event_handler_error_is_reported() {
         logged.iter().any(|l| l.contains("uncaught exception")),
         "{logged:?}"
     );
+}
+
+/// Items without an end (one holding itself, a tree of data that nests
+/// thousands deep) are a prop refused with a warning, not the end of the
+/// app's process.
+#[test]
+fn items_nested_without_an_end_are_refused() {
+    let (_engine, rx) = start(
+        r#"import { mount, Text, View } from "nsh";
+import { MenuButton, Tree } from "nsh/base";
+const circle: any = { id: "a", label: "a" };
+circle.children = [circle];
+let deep: any = { id: "end", label: "end" };
+for (let i = 0; i < 5000; i++) deep = { id: `${i}`, label: "a", children: [deep] };
+const menu: any = { id: "a", label: "a" };
+menu.items = [menu];
+mount(() => (
+  <View>
+    <Tree items={[circle]} />
+    <Tree items={[deep]} />
+    <MenuButton items={[menu]}><Text>More</Text></MenuButton>
+    <Text>ready</Text>
+  </View>
+));
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "ready"));
+    assert!(batches.iter().any(|b| shows(b, "ready")));
 }
 
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
@@ -2707,7 +2736,7 @@ mount(() => (
       multiline
       style={{ placeholderColor: "#00ff00", selectionColor: "#0000ff" }}
     />
-    <Input class="placeholder:text-white selection:bg-black" />
+    <Input class="placeholder:text-white selection:bg-black" keyboardType="ascii-capable" />
     <Text style={{ userSelect: "text", selectionColor: "#ff0000" }}>Pick me</Text>
   </>
 ));
@@ -2739,7 +2768,7 @@ fn inputs_and_selectable_text_carry_their_traits() {
                 KeyboardType::NumbersAndPunctuation,
                 KeyboardAppearance::Default
             ),
-            (KeyboardType::Default, KeyboardAppearance::Default),
+            (KeyboardType::AsciiCapable, KeyboardAppearance::Default),
         ]
     );
     let c = &inputs[1];
@@ -3229,6 +3258,8 @@ fn the_apps_font_scale_overrides_the_systems() {
     // The system's text size changes: the app's holds.
     engine.control().set_environment(Environment {
         font_scale: 2.0,
+        // Android's at 2: large text grows less.
+        font_curve: Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px)),
         color_scheme: nsh_core::platform::ColorScheme::Dark,
         ..Environment::default()
     });
@@ -3249,7 +3280,7 @@ fn the_apps_font_scale_overrides_the_systems() {
         system.iter().any(|b| shows(b, "scale 2 dark")),
         "{system:?}"
     );
-    assert_eq!(sample(&system), Some(size * 2.0));
+    assert_eq!((size, sample(&system)), (14.0, Some(26.0)));
 }
 
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
@@ -3485,7 +3516,7 @@ fn menu_icons_reach_the_platform_as_image_sources() {
 
 /// `Menu.setApplicationMenu` reaches the platform as items with ids and
 /// shortcuts (a role's by default), and the platform's `onMenu` calls the
-/// chosen item's function; mobile platforms get nothing.
+/// chosen item's function; Android gets nothing.
 #[test]
 fn menus_reach_the_platform_and_call_back() {
     use nsh_core::desktop::{DesktopCommand, Key, MenuAction, MenuItem, MenuRole, Shortcut};
@@ -3588,8 +3619,14 @@ fn menus_reach_the_platform_and_call_back() {
             .any(|b| shows(b, "copied closed"))
     );
 
-    // On a phone, nothing is sent.
-    let (_engine, rx) = start(MENU);
+    // On Android, nothing is sent.
+    let (_engine, rx) = start_in(
+        MENU,
+        Environment {
+            os: nsh_engine::Os::Android,
+            ..Environment::default()
+        },
+    );
     let batches = settle(&rx);
     assert!(!batches.iter().flat_map(|b| &b.items).any(|i| matches!(
         i,
@@ -4299,6 +4336,64 @@ fn set_locale_lays_a_js_app_out_in_its_languages_direction() {
         })
         .next_back();
     assert_eq!(last, Some(true));
+}
+
+/// An app in English, whose translations change (`CHANGE`) when pressed.
+const LANGUAGE_PACK: &str = r#"import { mount, Text, View } from "nsh";
+import { addTranslations, t } from "nsh/i18n";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ translations: { en: { hello: "Hello" } } }));
+
+mount(() => (
+  <View>
+    <Text onPress={() => CHANGE}>{t("hello")}</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn a_js_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
+    let arabic = nsh_engine::Locale::parse("ar-SA").unwrap();
+    let mut environment = Environment {
+        locale: arabic,
+        rtl: true,
+        ..Environment::default()
+    };
+    environment.locale_settings.languages = nsh_engine::Languages::one(arabic);
+    // The root's direction by the time `text` shows, and the text's id.
+    let shown = |rx: &Receiver<MountBatch>, text: &str| {
+        let batches = until(rx, |b| shows(b, text));
+        let items = batches.iter().flat_map(|b| &b.items);
+        let direction = items.rev().find_map(|item| match item {
+            MountItem::LayoutDirection { rtl } => Some(*rtl),
+            _ => None,
+        });
+        let id = text_ids(batches.last().unwrap(), text).unwrap();
+        (direction, id)
+    };
+    // It gets Arabic, or has no translations left: then the user's counts.
+    for (change, after) in [
+        (r#"addTranslations({ ar: { hello: "مرحبا" } })"#, "مرحبا"),
+        (
+            r#"i18n(JSON.stringify({ translations: {} }))"#,
+            "ar-SA.hello",
+        ),
+    ] {
+        let (engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", change), environment);
+        // It has no Arabic: its English, left to right.
+        let (direction, id) = shown(&rx, "Hello");
+        assert_eq!(direction, Some(false));
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        assert_eq!(shown(&rx, after).0, Some(true), "{change}");
+    }
+    // A page's own direction stays, also where it is that of the user's
+    // Arabic.
+    environment.explicit_direction = true;
+    let (_engine, rx) = start_in(&LANGUAGE_PACK.replace("CHANGE", "{}"), environment);
+    assert_eq!(shown(&rx, "Hello").0, Some(true));
 }
 
 /// Persian's data, as the bundle of an app listing it carries it: numbers
@@ -6090,6 +6185,107 @@ function App() {
 
 mount(App);
 "##;
+
+const REVEALED_ROWS: &str = r##"import { mount, signal, View, type ViewRef } from "nsh";
+import { Collapsible } from "nsh/base";
+
+const open = signal(true);
+const rows = signal(["a", "b"]);
+const content = (
+  <View testID="content">
+    <Each of={rows()} key={(row) => row}>
+      {(row) => <View testID={row()} style={{ height: 20 }} />}
+    </Each>
+  </View>
+);
+let region: ViewRef | undefined;
+const toggle = () => { TOGGLE };
+mount(() => (
+  <View>
+    <View testID="toggle" onPress={toggle} />
+    <View testID="prepend" onPress={() => rows.set(["new", ...rows()])} />
+    REGION
+    <View testID="after" style={{ height: 20 }} />
+  </View>
+));
+"##;
+
+/// #8703, from TSX: rows that moved while a region was closed show at their
+/// new places as it opens, with what follows it still moving along. The
+/// content goes back into the tree before a component's `animate_layout`
+/// command runs, as it does before an `animateLayout` that comes after the
+/// signal's `set`.
+#[test]
+fn rows_changed_while_a_region_was_closed_show_at_their_new_places() {
+    const COLLAPSIBLE: &str = "<Collapsible reveal open={open()} content={content} />";
+    const OWN: &str =
+        "<View ref={(view) => { region = view; }}><If when={open()}>{content}</If></View>";
+    for (toggle, region) in [
+        ("open.set(!open());", COLLAPSIBLE),
+        ("region?.animateLayout(); open.set(!open());", OWN),
+        // Out of a handler, whose writes wait for its end.
+        (
+            "setTimeout(() => { open.set(!open()); region?.animateLayout(); }, 0);",
+            OWN,
+        ),
+    ] {
+        let app = (REVEALED_ROWS.replace("TOGGLE", toggle)).replace("REGION", region);
+        let (engine, rx) = start(&app);
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first frame");
+        let by_test_id = |test_id: &str| {
+            let view = first.items.iter().find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(*id)
+                }
+                _ => None,
+            });
+            view.expect(test_id)
+        };
+        let press = |test_id: &str| {
+            let view = by_test_id(test_id);
+            (engine.control()).dispatch_event(view, EventKind::Press, EventPayload::None);
+        };
+        press("toggle");
+        let has =
+            |batch: &MountBatch, wanted: fn(&MountItem) -> bool| batch.items.iter().any(wanted);
+        let closed = until(&rx, |b| has(b, |i| matches!(i, MountItem::Remove { .. })));
+        assert!(has(closed.last().unwrap(), |i| matches!(
+            i,
+            MountItem::Remove { .. }
+        )));
+        press("prepend");
+        press("toggle");
+        // The top of each frame, and whether it animates.
+        let mut frames = std::collections::HashMap::new();
+        until(&rx, |batch| {
+            let mut animates = false;
+            for item in &batch.items {
+                match item {
+                    MountItem::LayoutAnimation(a) => animates = a.update.is_some(),
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(*id, (frame.origin.y.0, animates));
+                    }
+                    _ => {}
+                }
+            }
+            frames.contains_key(&by_test_id("a"))
+        });
+        assert_eq!(
+            frames.get(&by_test_id("a")),
+            Some(&(20.0, false)),
+            "{toggle}"
+        );
+        assert_eq!(
+            frames.get(&by_test_id("b")),
+            Some(&(40.0, false)),
+            "{toggle}"
+        );
+        let after = frames.get(&by_test_id("after"));
+        assert_eq!(after, Some(&(60.0, true)), "{toggle}: it is pushed along");
+    }
+}
 
 /// `nsh/base`'s `Collapsible`: its children always, its `content` after
 /// them only while the app's `open` holds, made once and kept, so what is in
@@ -8117,6 +8313,915 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
         Vec::<String>::new(),
         "a turn back asks nothing"
     );
+}
+
+/// A calendar whose function takes 1 ms a day, with the focus on December
+/// 31, 2026 and the keys of its days bound: the engine, its batches, the
+/// views of the day, of the next month's button and of the app's own that
+/// sets December 10, and the keymap.
+fn slow_matcher_calendar() -> (
+    Engine,
+    Receiver<MountBatch>,
+    [nsh_core::NodeId; 3],
+    Arc<Keymap>,
+) {
+    let (engine, rx) = start_in(
+        r##"import { mount, signal, Text, View } from "nsh";
+import { Calendar } from "nsh/base";
+
+const picked = signal("none");
+const value = signal<string | null>("2026-12-31");
+const slow = () => {
+  for (const end = performance.now() + 1; performance.now() < end; );
+  return false;
+};
+mount(() => (
+  <View>
+    <Text>{`picked ${picked()}`}</Text>
+    <View
+      role="button"
+      accessibilityLabel="Set"
+      onPress={() => value.set("2026-12-10")}
+    />
+    <Calendar
+      value={value()}
+      disabledMatcher={slow}
+      nextAccessibilityLabel="Next month"
+      onChange={(e) => {
+        value.set(e.value as string | null);
+        picked.set(String(e.value));
+      }}
+    />
+  </View>
+));
+"##,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            idiom: nsh_engine::Idiom::Desktop,
+            ..Environment::default()
+        },
+    );
+    let mut all = until(&rx, |b| shows(b, "picked none"));
+    all.extend(settle(&rx));
+    let button = |label: &str| {
+        let labelled = |props: &nsh_core::ViewProps| {
+            props.accessibility.role == nsh_core::AccessibilityRole::Button
+                && props.accessibility.label.as_deref() == Some(label)
+        };
+        all.iter()
+            .flat_map(|b| b.items.iter())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if labelled(props) => Some(*id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let [day, next, set] = ["2026-12-31", "Next month", "Set"].map(button);
+    engine
+        .control()
+        .dispatch_event(day, EventKind::Focus, EventPayload::None);
+    let keymap = until(&rx, |b| last_keymap(b).is_some())
+        .last()
+        .and_then(last_keymap)
+        .unwrap();
+    (engine, rx, [day, next, set], keymap)
+}
+
+fn last_keymap(b: &MountBatch) -> Option<Arc<Keymap>> {
+    b.items.iter().rev().find_map(|i| match i {
+        MountItem::Keymap(k) => Some(k.clone()),
+        _ => None,
+    })
+}
+
+fn press_bound(engine: &Engine, keymap: &Keymap, key: &str) {
+    let stroke = Keystroke::parse(key, nsh_engine::Os::MacOs).unwrap();
+    let KeyMatch::Fire(id) = find_in_any(keymap, stroke) else {
+        panic!("{key} is not bound")
+    };
+    engine.control().dispatch_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        EventPayload::Value(PayloadValue::Number(f64::from(id))),
+    );
+}
+
+/// The views a batch gives the focus, in order.
+fn focuses(b: &MountBatch) -> Vec<nsh_core::NodeId> {
+    b.items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The keys pressed ahead of the function's answers all count, in order,
+/// while the platform reports the focus of each move late: the blur of the
+/// day before, then the focus.
+#[test]
+fn keys_ahead_of_a_calendars_js_matcher_keep_their_order() {
+    // The platform takes 5 ms to report a focus, so the focus of a move
+    // comes between the keys after it.
+    for _ in 0..3 {
+        let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
+        for key in ["pagedown", "pagedown", "pagedown", "pagedown", "enter"] {
+            press_bound(&engine, &keymap, key);
+        }
+        let mut focused = day;
+        let ended = until(&rx, |b| {
+            for id in focuses(b) {
+                std::thread::sleep(Duration::from_millis(5));
+                let control = engine.control();
+                control.dispatch_event(focused, EventKind::Blur, EventPayload::None);
+                control.dispatch_event(id, EventKind::Focus, EventPayload::None);
+                focused = id;
+            }
+            !shows(b, "picked none")
+                && b.items.iter().any(
+                    |i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("picked ")),
+                )
+        });
+        assert!(shows(ended.last().unwrap(), "picked 2027-04-28"));
+    }
+}
+
+/// Keys that wait for the function's answers about January and then move in
+/// one update, there and back: a platform reports one focus for them, and
+/// the days' keys are unbound once it leaves.
+#[test]
+fn a_calendars_keys_unbind_after_moves_made_in_one_update() {
+    let (engine, rx, [day, ..], keymap) = slow_matcher_calendar();
+    for key in ["pagedown", "left", "left", "right"] {
+        press_bound(&engine, &keymap, key);
+    }
+    let mut focused = day;
+    let mut left = keymap;
+    // A view the focus only passed takes none, and one that has it reports
+    // none.
+    let mut hear = |engine: &Engine, focused: &mut nsh_core::NodeId, batches: Vec<MountBatch>| {
+        for b in &batches {
+            if let Some(k) = last_keymap(b) {
+                left = k;
+            }
+            if let Some(id) = focuses(b).pop().filter(|id| id != focused) {
+                let control = engine.control();
+                control.dispatch_event(*focused, EventKind::Blur, EventPayload::None);
+                control.dispatch_event(id, EventKind::Focus, EventPayload::None);
+                *focused = id;
+            }
+        }
+    };
+    let moved = until(&rx, |b| !focuses(b).is_empty());
+    hear(&engine, &mut focused, moved);
+    hear(&engine, &mut focused, settle(&rx));
+    assert_ne!(focused, day);
+    engine
+        .control()
+        .dispatch_event(focused, EventKind::Blur, EventPayload::None);
+    hear(&engine, &mut focused, settle(&rx));
+    let right = Keystroke::parse("right", nsh_engine::Os::MacOs).unwrap();
+    assert!(
+        !matches!(find_in_any(&left, right), KeyMatch::Fire(_)),
+        "the arrows are bound outside the days"
+    );
+}
+
+/// A calendar on December 31, 2026 whose function answers only as the test
+/// says so, and disables the days `disabled` is true for; its props are
+/// `props`. The platform reports each focus it is asked for.
+struct LateCalendar {
+    engine: Engine,
+    rx: Receiver<MountBatch>,
+    all: Vec<MountBatch>,
+    keymap: Option<Arc<Keymap>>,
+    focused: nsh_core::NodeId,
+    /// The cell of December 31 (of January 28 once January is shown).
+    day: nsh_core::NodeId,
+}
+
+impl LateCalendar {
+    fn new(disabled: &str, props: &str) -> Self {
+        let source = r##"import { mount, signal, Text, View } from "nsh";
+import { Calendar } from "nsh/base";
+
+const picked = signal("none");
+const value = signal<any>(START);
+const waiting: (() => void)[] = [];
+const matcher = ((date: string) =>
+  new Promise((answer) => waiting.push(() => answer(DISABLED)))) as any;
+const change = (next: any) => {
+  value.set(next);
+  picked.set([next].flat().join(" to "));
+};
+mount(() => (
+  <View>
+    <Text>{`picked ${picked()}`}</Text>
+    <View role="button" accessibilityLabel="Set" onPress={() => value.set("2026-12-10")} />
+    <View
+      role="button"
+      accessibilityLabel="Answer"
+      onPress={() => waiting.splice(0).forEach((answer) => answer())}
+    />
+    <View
+      role="button"
+      accessibilityLabel="Answer January"
+      onPress={() => waiting.splice(0, 35).forEach((answer) => answer())}
+    />
+    <Calendar
+      value={value()}
+      disabledMatcher={matcher}
+      nextAccessibilityLabel="Next month"
+      onChange={(e: any) => change(e.value)}
+      PROPS
+    />
+  </View>
+));
+"##;
+        let start = match props.contains("range") {
+            true => "[null, null]",
+            false => r#""2026-12-31""#,
+        };
+        // Without a value the calendar would open on the month of the day the
+        // test runs on.
+        let props = &format!(r#"defaultMonth="2026-12-01" {props}"#);
+        let source = source
+            .replace("DISABLED", disabled)
+            .replace("PROPS", props)
+            .replace("START", start);
+        let (engine, rx) = start_in(
+            &source,
+            Environment {
+                os: nsh_engine::Os::MacOs,
+                idiom: nsh_engine::Idiom::Desktop,
+                ..Environment::default()
+            },
+        );
+        let all = until(&rx, |b| shows(b, "picked none"));
+        let mut calendar = Self {
+            engine,
+            rx,
+            all,
+            keymap: None,
+            focused: ROOT_ID,
+            day: ROOT_ID,
+        };
+        calendar.hear();
+        calendar.act("answer");
+        calendar.day = calendar.button("2026-12-31");
+        calendar.focus(calendar.day);
+        calendar.hear();
+        calendar
+    }
+
+    fn event(&self, id: nsh_core::NodeId, kind: EventKind) {
+        self.engine
+            .control()
+            .dispatch_event(id, kind, EventPayload::None);
+    }
+
+    fn button(&self, label: &str) -> nsh_core::NodeId {
+        self.all
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some(label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {label}"))
+    }
+
+    fn focus(&mut self, id: nsh_core::NodeId) {
+        if self.focused != ROOT_ID {
+            self.event(self.focused, EventKind::Blur);
+        }
+        self.focused = id;
+        self.event(id, EventKind::Focus);
+    }
+
+    /// The batches until the engine has nothing left to run.
+    fn settled(&self) -> Vec<MountBatch> {
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.engine.control().flush(move |idle| {
+                let _ = tx.send(idle);
+            });
+            if rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                return self.rx.try_iter().collect();
+            }
+        }
+    }
+
+    /// Takes the batches until none comes, and reports their focus.
+    fn hear(&mut self) {
+        loop {
+            let batches = self.settled();
+            let mut asked = None;
+            for b in &batches {
+                if let Some(k) = last_keymap(b) {
+                    self.keymap = Some(k);
+                }
+                asked = focuses(b).pop().or(asked);
+            }
+            self.all.extend(batches);
+            match asked.filter(|id| *id != self.focused && self.takes_focus(*id)) {
+                Some(id) => self.focus(id),
+                None => return,
+            }
+        }
+    }
+
+    /// A step of the user, the app or the function, `+` between those that
+    /// one turn takes, as the app is busy when they come.
+    fn act(&mut self, steps: &str) {
+        let (sent, busy) = std::sync::mpsc::channel::<()>();
+        self.engine.control().flush(move |_| {
+            let _ = busy.recv();
+        });
+        for step in steps.split('+') {
+            match step {
+                "answer" => self.event(self.button("Answer"), EventKind::Press),
+                "answer january" => self.event(self.button("Answer January"), EventKind::Press),
+                "set" => self.event(self.button("Set"), EventKind::Press),
+                "next" => self.event(self.button("Next month"), EventKind::Press),
+                "leave" => {
+                    self.event(self.focused, EventKind::Blur);
+                    self.focused = ROOT_ID;
+                }
+                "press" => self.event(self.day, EventKind::Press),
+                key => press_bound(&self.engine, self.keymap.as_ref().unwrap(), key),
+            }
+        }
+        drop(sent);
+        self.hear();
+    }
+
+    /// Whether platforms give `id` a focus asked for: not once it is no stop.
+    fn takes_focus(&self, id: nsh_core::NodeId) -> bool {
+        let items = self.all.iter().flat_map(|b| &b.items);
+        items
+            .filter_map(|i| match i {
+                MountItem::ViewProps { id: to, props } if *to == id => Some(props),
+                _ => None,
+            })
+            .next_back()
+            .is_some_and(|p| p.focusable == Some(true) && !p.accessibility.state.disabled)
+    }
+
+    /// Whether the days' Right is bound.
+    fn arrows_bound(&self) -> bool {
+        let right = Keystroke::parse("right", nsh_engine::Os::MacOs).unwrap();
+        matches!(
+            find_in_any(self.keymap.as_ref().unwrap(), right),
+            KeyMatch::Fire(_)
+        )
+    }
+
+    fn picked(&self) -> String {
+        self.all
+            .iter()
+            .flat_map(|b| &b.items)
+            .filter_map(|i| match i {
+                MountItem::Text { text, .. } => text.text.strip_prefix("picked "),
+                _ => None,
+            })
+            .next_back()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+/// What `steps` pick, the function disabling the days `disabled` is true
+/// for.
+fn late_calendar_picks(disabled: &str, props: &str, steps: &[&str]) -> String {
+    let mut calendar = LateCalendar::new(disabled, props);
+    for step in steps {
+        calendar.act(step);
+    }
+    calendar.picked()
+}
+
+/// The keys that one turn takes, there and back or over several months, end
+/// on the last one's day, with a function or without: Return picks it, and
+/// the days' keys are unbound once the focus leaves.
+#[test]
+fn a_calendars_keys_of_one_turn_leave_none_bound() {
+    let rule = r#"disabledMatcher={{ before: "2000-01-01" }}"#;
+    for props in ["", rule] {
+        for (keys, day) in [
+            ("right", "2027-01-01"),
+            ("right+left", "2026-12-31"),
+            ("right+left+right", "2027-01-01"),
+            ("pagedown+pageup+pagedown", "2027-01-31"),
+            ("pagedown+pagedown+right", "2027-03-01"),
+        ] {
+            let mut calendar = LateCalendar::new("false", props);
+            for step in [keys, "answer", "enter", "answer"] {
+                calendar.act(step);
+            }
+            assert_eq!(calendar.picked(), day, "{keys} with {props:?}");
+            calendar.act(keys);
+            calendar.act("leave");
+            assert!(
+                !calendar.arrows_bound(),
+                "{keys} with {props:?} leaves the arrows bound"
+            );
+        }
+    }
+}
+
+/// A day a key moved to gives no focus when the app takes it away in the
+/// same turn, as disabled or with its month: the days' keys are unbound once
+/// the focus leaves.
+#[test]
+fn a_calendars_keys_unbind_after_a_move_the_app_undid() {
+    for props in [
+        r#"disabledMatcher={{ before: value() === "2026-12-10" ? "2100-01-01" : "2000-01-01" }}"#,
+        r#"disabledMatcher={undefined} numberOfMonths={value() === "2026-12-10" ? 1 : 2}"#,
+    ] {
+        for steps in ["right+set", "set+right", "left+set", "set+left"] {
+            let mut calendar = LateCalendar::new("false", props);
+            calendar.act(steps);
+            calendar.act("leave");
+            assert!(!calendar.arrows_bound(), "{steps} with {props}");
+        }
+    }
+}
+
+/// A key moves at once to a day the function did not answer about. Once it
+/// disables that day the keyboard goes on to the next one left, else back,
+/// and the keys stay bound: the last Return picks where it is.
+#[test]
+fn a_calendars_keyboard_goes_on_from_a_day_its_matcher_disables() {
+    for (disabled, keys, day) in [
+        ("false", "pagedown", "2027-01-31"),
+        // On in the direction of the move.
+        (r#"date === "2027-01-31""#, "pagedown", "2027-02-01"),
+        (r#"date === "2026-11-30""#, "pageup", "2026-11-29"),
+        // None left after it that is known: back, at last to where the
+        // keyboard was.
+        (r#"date > "2027-01-20""#, "pagedown", "2027-01-20"),
+        (r#"date > "2026-12-31""#, "pagedown", "2026-12-31"),
+        (
+            r#"date > "2026-12-31""#,
+            "pagedown+pagedown+right",
+            "2026-12-31",
+        ),
+    ] {
+        let picked = late_calendar_picks(disabled, "", &[keys, "answer", "enter", "answer"]);
+        assert_eq!(picked, day, "{keys} with {disabled}");
+    }
+}
+
+/// Return on a day the function did not answer about picks that day once it
+/// did, whatever happened to the focus and the months meanwhile, and none
+/// if it disables the day.
+#[test]
+fn a_calendars_return_waits_for_its_matcher() {
+    let january = "2027-01-31";
+    for (disabled, steps, day) in [
+        ("false", &["pagedown+enter", "answer"][..], january),
+        ("false", &["pagedown", "enter", "answer"], january),
+        ("false", &["pagedown+enter", "leave", "answer"], january),
+        ("false", &["pagedown+enter", "next", "answer"], january),
+        ("false", &["pagedown+enter+next", "answer"], january),
+        ("false", &["pagedown+enter+pagedown", "answer"], january),
+        (
+            r#"date === "2027-01-31""#,
+            &["pagedown+enter", "answer"],
+            "none",
+        ),
+        // A later pick replaces it.
+        (
+            "false",
+            &["pagedown+enter", "pagedown+enter", "answer"],
+            "2027-02-28",
+        ),
+        (
+            "false",
+            &["pagedown+enter", "press", "answer"],
+            "2027-01-28",
+        ),
+        // A value the app sets counts if it came later, not if the keys
+        // came after it.
+        ("false", &["pagedown+enter", "set", "answer"], "none"),
+        (
+            "false",
+            &["enter", "pagedown+enter", "set", "answer"],
+            "2026-12-31",
+        ),
+        ("false", &["set+pagedown+enter", "answer"], january),
+        (
+            "false",
+            &["set", "press", "pagedown+enter", "answer"],
+            january,
+        ),
+    ] {
+        assert_eq!(late_calendar_picks(disabled, "", steps), day, "{steps:?}");
+    }
+}
+
+/// The answers do not turn the months back to where the keyboard was.
+#[test]
+fn a_calendars_answers_leave_the_months_the_app_turned() {
+    let mut calendar = LateCalendar::new(r#"date === "2027-01-31""#, "");
+    calendar.act("pagedown");
+    calendar.act("set");
+    let before = calendar.all.len();
+    calendar.act("answer");
+    assert!(calendar.all[before..].iter().all(|b| focuses(b).is_empty()));
+}
+
+/// A rule in place of the function that disables every later day leaves the
+/// keyboard on the last day before, without looking through all of them.
+#[test]
+fn a_calendars_keyboard_goes_on_from_a_day_a_new_rule_disables() {
+    let rule = r#"disabledMatcher={picked() === "none" ? matcher : { after: "2026-12-15" }}"#;
+    assert_eq!(
+        late_calendar_picks("false", rule, &["enter", "enter"]),
+        "2026-12-15"
+    );
+}
+
+/// An app that changes the picked date in `onChange` does not take the keys
+/// typed after that pick away.
+#[test]
+fn a_calendars_return_counts_after_the_app_changed_the_last_pick() {
+    let change =
+        r#"onChange={(e: any) => { change(e.value); value.set(e.value.replace(/..$/, "01")); }}"#;
+    for steps in [
+        &["left+enter+pagedown+enter", "answer"][..],
+        &["left+enter", "right", "pagedown+enter", "answer"],
+    ] {
+        let picked = late_calendar_picks("false", change, steps);
+        assert!(picked.starts_with("2027-01-"), "{steps:?} picked {picked}");
+    }
+}
+
+/// Both ends of a range picked before the function answered count, in
+/// order.
+#[test]
+fn a_calendars_range_waits_for_its_matcher() {
+    let keys = ["pagedown+enter", "pagedown+enter", "answer"];
+    assert_eq!(
+        late_calendar_picks("false", "range", &keys),
+        "2027-01-31 to 2027-02-28"
+    );
+    // The start is answered first, and the app changes it: the end counts.
+    let change = r#"range onChangeStart={() => value.set(["2027-01-15", null])}"#;
+    let keys = [
+        "pagedown+enter",
+        "pagedown+enter",
+        "answer january",
+        "answer",
+    ];
+    assert_eq!(
+        late_calendar_picks("false", change, &keys),
+        "2027-01-15 to 2027-02-28"
+    );
+    // A value the app sets later takes the place of both.
+    let keys = ["enter", "pagedown+enter", "set", "answer"];
+    let picked = late_calendar_picks("false", "range", &keys);
+    assert!(!picked.contains("2027"), "{picked}");
+}
+
+/// A date picker's popup on a desktop, opened on a day the app's function
+/// disables, gives the keyboard to the day after it that takes the focus,
+/// once the function answered.
+#[test]
+fn a_date_picker_opens_on_a_day_its_js_matcher_leaves_enabled() {
+    use nsh_core::AccessibilityRole;
+    let (engine, rx) = start_in(
+        r##"import { mount, Text, View } from "nsh";
+import { DatePicker } from "nsh/base";
+
+mount(() => (
+  <DatePicker
+    defaultValue="2026-10-14"
+    disabledMatcher={(date) => date.endsWith("-14")}
+    accessibilityLabel="Due"
+    trigger={<View><Text>Pick</Text></View>}
+  />
+));
+"##,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            idiom: nsh_engine::Idiom::Desktop,
+            ..Environment::default()
+        },
+    );
+    let labeled = |batches: &[MountBatch], role: AccessibilityRole, id: Option<u32>| {
+        batches
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .find_map(|i| match i {
+                MountItem::ViewProps { id: at, props }
+                    if props.accessibility.role == role && id.is_none_or(|id| id == *at) =>
+                {
+                    Some((*at, props.accessibility.label.as_deref()?.to_owned()))
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "Pick"));
+    let (due, _) = labeled(&first, AccessibilityRole::Combobox, None).unwrap();
+    engine
+        .control()
+        .dispatch_event(due, EventKind::Press, EventPayload::None);
+    let opened = settle(&rx);
+    let focused: Vec<_> = opened
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+            } => labeled(&opened, AccessibilityRole::Button, Some(*id)),
+            _ => None,
+        })
+        .map(|(_, label)| label)
+        .collect();
+    assert_eq!(focused.last().map(String::as_str), Some("2026-10-15"));
+}
+
+const BASE_EDITOR_LINE_NUMBERS: &str = r##"import { computed, mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+
+let asked = 0;
+const names = ["north", "east", "south"];
+
+function App() {
+  const caret = signal(0);
+  const count = signal(0);
+  const text = signal("one\ntwo\nthree");
+  const numbers = computed(() => {
+    const at = caret();
+    return (line: number) => (line === at ? "here" : names[line]);
+  });
+  const long = (line: number) => {
+    asked += 1;
+    return `no. ${line}`;
+  };
+  return (
+    <View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor value={text()} lineNumbers={numbers()} style={{ flex: 1 }} />
+      </View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor value={text()} lineNumbers={(line) => (line === 2 ? "a wide text" : `${"ab"[line]}.`)} style={{ flex: 1 }} />
+      </View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor defaultValue={"line\n".repeat(9999)} lineNumbers={long} style={{ flex: 1 }} />
+      </View>
+      <View testID="move" onPress={() => caret.set(2)} />
+      <View testID="shorten" onPress={() => text.set("one\ntwo")} />
+      <View testID="count" onPress={() => count.set(asked)} />
+      <Text>{`Asked: ${count()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// `Editor`'s JS `lineNumbers` function gives the texts of the lines in and
+/// around the view, not of each line. A function a `computed` makes again
+/// as the caret moves is asked again, its texts replacing the last one's,
+/// and a line that goes no longer holds the gutter wide.
+#[test]
+fn an_editors_js_line_numbers_show_and_follow_a_new_function() {
+    let (engine, rx) = start(BASE_EDITOR_LINE_NUMBERS);
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+    };
+    // The gutter's texts, whichever batch each came in.
+    let texts = |batches: &[MountBatch]| {
+        let mut texts = std::collections::HashMap::new();
+        for item in batches.iter().flat_map(|b| b.items.iter()) {
+            match item {
+                MountItem::Text { id, text, .. } => {
+                    texts.insert(*id, text.text.to_string());
+                }
+                MountItem::Delete { id, .. } => {
+                    texts.remove(id);
+                }
+                _ => {}
+            }
+        }
+        texts
+    };
+    let named = |batches: &[MountBatch]| {
+        let mut texts: Vec<String> = texts(batches).into_values().collect();
+        texts.retain(|t| ["here", "north", "east", "south"].contains(&t.as_str()));
+        texts.sort();
+        texts
+    };
+    let mut all = until(&rx, |b| shows(b, "no. 2"));
+    all.extend(settle(&rx));
+    assert_eq!(named(&all), ["east", "here", "south"]);
+    press(test_view(&all, "move"));
+    all.extend(until(&rx, |b| shows(b, "north")));
+    all.extend(settle(&rx));
+    assert_eq!(named(&all), ["east", "here", "north"]);
+
+    let width = |batches: &[MountBatch], text: &str| {
+        let texts = texts(batches);
+        let id = texts.iter().find(|(_, t)| *t == text).expect(text).0;
+        frame_of(batches, *id).expect("a frame").size.width
+    };
+    let wide = width(&all, "a.");
+    press(test_view(&all, "shorten"));
+    all.extend(settle(&rx));
+    let narrow = width(&all, "a.");
+    assert!(narrow < wide / 3.0, "{narrow:?} of {wide:?}");
+
+    press(test_view(&all, "count"));
+    let counted = settle(&rx);
+    let asked = texts(&counted)
+        .into_values()
+        .find_map(|t| t.strip_prefix("Asked: ")?.parse::<u32>().ok())
+        .expect("a count");
+    assert!((1..300).contains(&asked), "asked {asked} times");
+}
+
+const BASE_EDITOR_RELATIVE_LINE_NUMBERS: &str = r##"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+
+let asked = 0;
+
+function App() {
+  const caret = signal(0);
+  const other = signal(0);
+  const count = signal(0);
+  const shown = signal(true);
+  const relative = (at: number) => (line: number) => {
+    asked += 1;
+    return line === at ? `at ${line}` : `${Math.abs(line - at)} off`;
+  };
+  return (
+    <View>
+      <If when={shown()}>
+        <View style={{ width: 400, height: 200 }}>
+          <Editor value={"one\ntwo\nthree\nfour"} lineNumbers={relative(caret())} style={{ flex: 1 }} />
+        </View>
+      </If>
+      <View testID="move" onPress={() => caret.update((at) => at + 1)} />
+      <View testID="other" onPress={() => other.update((n) => n + 1)} />
+      <View testID="hide" onPress={() => shown.set(false)} />
+      <View testID="count" onPress={() => count.set(asked)} />
+      <Text>{`Asked: ${count()}`}</Text>
+      <Text>{`Other: ${other()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// A TSX `lineNumbers` made from a signal is another function as it changes,
+/// asked once about each line; not for another signal, nor once the editor
+/// is gone.
+#[test]
+fn an_editors_js_line_numbers_made_from_a_signal_follow_it() {
+    let (engine, rx) = start(BASE_EDITOR_RELATIVE_LINE_NUMBERS);
+    let mut all = until(&rx, |b| shows(b, "at 0") && shows(b, "3 off"));
+    all.extend(settle(&rx));
+    let press = |all: &mut Vec<MountBatch>, name: &str| {
+        let id = test_view(all, name);
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        let before = all.len();
+        all.extend(settle(&rx));
+        let mut texts: Vec<String> = all[before..]
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect();
+        texts.sort();
+        texts
+    };
+    let asked = |all: &mut Vec<MountBatch>| {
+        press(all, "count")
+            .iter()
+            .find_map(|t| t.strip_prefix("Asked: ")?.parse::<u32>().ok())
+    };
+    assert_eq!(asked(&mut all), Some(4), "each line once");
+    // Lines 0, 1 and 3 have other texts; line 2 is one off again, not two.
+    let moved = press(&mut all, "move");
+    assert_eq!(moved, ["1 off", "1 off", "2 off", "at 1"]);
+    assert_eq!(asked(&mut all), Some(8), "each line once more");
+    let moved = press(&mut all, "move");
+    assert_eq!(moved, ["1 off", "1 off", "2 off", "at 2"]);
+    assert_eq!(asked(&mut all), Some(12));
+    assert_eq!(press(&mut all, "other"), ["Other: 1"]);
+    assert_eq!(asked(&mut all), None, "the count is as it was");
+    press(&mut all, "hide");
+    press(&mut all, "move");
+    assert_eq!(
+        asked(&mut all),
+        None,
+        "nobody asks for an editor that is gone"
+    );
+}
+
+/// Another line count or another function has texts to come, which a JS
+/// function gives a turn later: the gutter does not narrow for the batch
+/// between, moving the text left and back.
+#[test]
+fn an_editors_gutter_waits_for_the_js_line_numbers_to_narrow() {
+    let (engine, rx) = start(
+        r#"import { mount, signal, View } from "nsh";
+import { Editor } from "nsh/base";
+
+const text = signal("one\n".repeat(9998) + "end");
+const mark = signal("-");
+const numbers = (mark: string) => (line: number) => `${line + 1}${mark}`;
+
+mount(() => (
+  <View>
+    <View style={{ width: 400, height: 100 }}>
+      <Editor value={text()} lineNumbers={numbers(mark())} style={{ flex: 1 }} />
+    </View>
+    <View testID="add" onPress={() => text.set("one\n".repeat(9999) + "end")} />
+    <View testID="mark" onPress={() => mark.set("+")} />
+    <View testID="cut" onPress={() => text.set("one\ntwo")} />
+  </View>
+));
+"#,
+    );
+    let mut all = until(&rx, |b| shows(b, "1-"));
+    all.extend(settle(&rx));
+    let first = all
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .filter_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text.as_str() == "1-" => Some(*id),
+            _ => None,
+        })
+        .next_back()
+        .expect("the first line's number");
+    let wide = frame_of(&all, first).expect("a frame").size.width;
+    // The widths the first line's number has after a press, batch by batch.
+    let widths = |name: &str| -> Vec<f32> {
+        engine.control().dispatch_event(
+            test_view(&all, name),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        let batches = settle(&rx);
+        let widths = batches
+            .iter()
+            .filter_map(|b| frame_of(std::slice::from_ref(b), first));
+        widths.map(|frame| frame.size.width.0).collect()
+    };
+    // 9 999 lines and then 10 000: a character more, and never less.
+    let added = widths("add");
+    assert!(!added.is_empty(), "the gutter widens");
+    assert!(added.iter().all(|w| *w > wide.0), "{added:?} from {wide:?}");
+    assert_eq!(widths("mark"), Vec::<f32>::new(), "as wide as before");
+    let cut = widths("cut");
+    assert!(cut.last().is_some_and(|w| *w < wide.0 / 1.5), "{cut:?}");
+    assert_eq!(cut.len(), 1, "narrower at once, not in steps");
+}
+
+/// A line the function throws for has no text, and the log says why.
+#[test]
+fn an_editors_js_line_numbers_that_throw_are_logged() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, View } from "nsh";
+import { Editor } from "nsh/base";
+
+function numbers(line: number) {
+  if (line === 1) throw new Error("no second line");
+  return `no. ${line}`;
+}
+
+mount(() => (
+  <View style={{ width: 400, height: 100 }}>
+    <Editor defaultValue={"one\ntwo\nthree"} lineNumbers={numbers} style={{ flex: 1 }} />
+  </View>
+));
+"#,
+    );
+    until(&rx, |b| shows(b, "no. 0") && shows(b, "no. 2"));
+    let logged = crate::logs::wait_for("no second line");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("line 1"), "{logged:?}");
 }
 
 const BASE_SELECT_DESKTOP: &str = r##"import { mount, Text, View } from "nsh";
@@ -14079,17 +15184,23 @@ import { MenuButton } from "nsh/base";
 import { Window } from "nsh/desktop";
 const chosen = signal("none");
 const dark = signal(false);
+const unread = signal(false);
 mount(() => <Window id="main"><View>
   <MenuButton accessibilityLabel="Account" title="me@example.com"
     accessibilityHint={dark() ? undefined : "Choose an appearance"}
     items={[
       { id: "settings", label: "Settings", icon: "gearshape" },
+      { id: "unread", label: "Unread", checked: unread(), closeOnSelect: false },
       { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
         { id: "light", label: "Light", checked: !dark() },
         { id: "dark", label: "Dark", checked: dark() },
       ] },
     ]}
-    onSelect={({ id }) => { chosen.set(id); if (id === "dark") dark.set(true); }}>
+    onSelect={({ id }) => {
+      chosen.set(id);
+      if (id === "dark") dark.set(true);
+      if (id === "unread") unread.set(!unread());
+    }}>
     <Text>Account</Text>
   </MenuButton>
   <Text>{`Chosen: ${chosen()}`}</Text>
@@ -14099,7 +15210,8 @@ mount(() => <Window id="main"><View>
 /// `nsh/base`'s `MenuButton` covers its content with the system's button on
 /// iOS and Android: the menu's items, title and label reach it as data, a
 /// chosen item comes back as `onSelect({ id })`, and the new checks reach
-/// the same button. A section of one choice says so.
+/// the same button. A section of one choice says so, and an item that keeps
+/// the menu open, whose choice is reported alike.
 #[test]
 fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() {
     use nsh_core::platform::{MENU_BUTTON_COMPONENT, Os};
@@ -14118,9 +15230,10 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             "the content shows"
         );
         let button = component_id(&initial, MENU_BUTTON_COMPONENT).expect("the system's button");
-        let appearance = |dark: bool| {
+        let menu = |unread: bool, dark: bool| {
             serde_json::json!([
                 { "id": "settings", "label": "Settings", "icon": "gearshape" },
+                { "id": "unread", "label": "Unread", "checked": unread, "closeOnSelect": false },
                 { "id": "", "label": "Appearance", "inline": true, "singleSelection": true, "items": [
                     { "id": "light", "label": "Light", "checked": !dark },
                     { "id": "dark", "label": "Dark", "checked": dark },
@@ -14129,7 +15242,7 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
         };
         assert_eq!(
             component_prop(&initial, button, "items"),
-            Some(appearance(false))
+            Some(menu(false, false))
         );
         assert_eq!(
             component_prop(&initial, button, "title"),
@@ -14143,18 +15256,27 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             component_prop(&initial, button, "accessibilityHint"),
             Some(serde_json::json!("Choose an appearance"))
         );
-        engine.control().dispatch_event(
-            button,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "select".into(),
-                data: serde_json::json!("dark"),
-            },
+        let choose = |event: &str, id: &str| {
+            engine.control().dispatch_event(
+                button,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: event.into(),
+                    data: serde_json::json!(id),
+                },
+            );
+        };
+        choose("selectOpen", "unread");
+        let updates = until(&rx, |batch| shows(batch, "Chosen: unread"));
+        assert_eq!(
+            component_prop(&updates, button, "items"),
+            Some(menu(true, false))
         );
+        choose("select", "dark");
         let updates = until(&rx, |batch| shows(batch, "Chosen: dark"));
         assert_eq!(
             component_prop(&updates, button, "items"),
-            Some(appearance(true))
+            Some(menu(true, true))
         );
         assert_eq!(
             component_prop(&updates, button, "accessibilityHint"),
@@ -14641,4 +15763,60 @@ setTimeout(() => source.set("two"), 0);
     assert_eq!(warned.len(), 1, "{warned:?}");
     // The bundle's location is mapped back to the app's file and line.
     assert!(warned[0].contains(".tsx:5:"), "{warned:?}");
+}
+
+const SPELL_CHECK_INPUTS: &str = r#"import { mount, View } from "nsh";
+import { Input } from "nsh/base";
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <Input testID="plain" multiline />
+    <Input testID="prose" multiline autoCorrect={false} spellCheck={true} />
+    <Input testID="code" multiline autoCorrect={true} spellCheck={false} />
+    <Input testID="password" multiline autoComplete="current-password" spellCheck={true} />
+  </View>
+));
+"#;
+
+#[test]
+fn input_spell_check_prop_reaches_the_native_config() {
+    use nsh_core::platform::Os;
+    let (_engine, rx) = start(SPELL_CHECK_INPUTS);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let test_id = |id: u32| {
+        first.items.iter().find_map(|i| match i {
+            MountItem::ViewProps { id: at, props } if *at == id => props.test_id.clone(),
+            _ => None,
+        })
+    };
+    let config = |name: &str| {
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Input { id, config } if test_id(*id).as_deref() == Some(name) => {
+                    Some((**config).clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the {name} input's config"))
+    };
+    let plain = config("plain");
+    assert_eq!(plain.spell_check, None);
+    assert!(plain.auto_correct);
+    assert!(plain.checks_spelling(Os::MacOs));
+    let prose = config("prose");
+    assert_eq!(prose.spell_check, Some(true));
+    assert!(!prose.auto_correct);
+    assert!(prose.checks_spelling(Os::MacOs));
+    let code = config("code");
+    assert_eq!(code.spell_check, Some(false));
+    assert!(code.auto_correct);
+    assert!(!code.checks_spelling(Os::MacOs));
+    let password = config("password");
+    assert_eq!(password.spell_check, Some(true));
+    assert!(password.visible_password());
+    assert!(!password.checks_spelling(Os::MacOs));
+    assert!(!password.checks_spelling(Os::Ios));
 }

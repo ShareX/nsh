@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { createContext, runInContext } from "node:vm";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, scaleFilter, CLASSES, webBridge };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -762,6 +763,43 @@ test("a view that only highlights files dragged over it hears the drag leave whe
   assert.deepEqual(heard, [[97, "onFileDragEnter"], [97, "onFileDrop"]]);
 });
 
+test("a file drag tells its moves and key changes, once each while it rests", async () => {
+  const { player } = fakePlayer();
+  const listeners = new Map();
+  const root = { parentNode: null, addEventListener: (type, f) => listeners.set(type, f) };
+  const target = { _id: 98, _events: new Set(["onFileDragEnter", "onFileDragOver", "onFileDrop"]), parentNode: root };
+  const quiet = { _id: 99, _events: new Set(["onFileDrop"]), parentNode: root };
+  player.mousePoint = (el, e) => [e.clientX - 10, e.clientY - 20];
+  player.point = (e) => [e.clientX, e.clientY];
+  const heard = [];
+  player.fileDrop = (el, kind, info) => heard.push([el._id, kind ? "drop" : "enter", info.modifiers]);
+  player.event = (id, name, e) => heard.push([id, name, e.position, e.pagePosition, e.modifiers.control, e.pressedButton]);
+  player.installFileDrop(root);
+  const fire = (type, on, clientX, ctrlKey) => listeners.get(type)({
+    target: on, clientX, clientY: 34, ctrlKey, buttons: type === "drop" ? 0 : 1,
+    dataTransfer: { types: ["Files"], items: [] }, preventDefault() {},
+  });
+  const over = (x, control) => [98, "onFileDragOver", { x: x - 10, y: 14 }, { x, y: 34 }, control, "left"];
+  fire("dragenter", target, 12, false);
+  fire("dragover", target, 12, false);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 12, true);
+  fire("dragover", target, 15, true);
+  fire("dragover", quiet, 15, true);
+  fire("dragover", target, 15, true);
+  fire("drop", target, 15, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(heard, [
+    [98, "enter", undefined],
+    over(12, false),
+    over(12, true),
+    over(15, true),
+    [98, "enter", undefined],
+    over(15, true),
+    [98, "drop", { control: true, alt: false, shift: false, platform: false }],
+  ]);
+});
+
 test("a directory-only file drop keeps the async microtask and current-app guard", async () => {
   const { player } = fakePlayer();
   const listeners = new Map();
@@ -786,7 +824,7 @@ test("a directory-only file drop keeps the async microtask and current-app guard
   listeners.get("drop")(dirDrop());
   assert.equal(calls.length, 0);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, files: [] }, parts: [] }]);
+  assert.deepEqual(calls, [{ id: 5, kind: 1, info: { mimeTypes: [""], x: 12, y: 34, modifiers: { control: false, alt: false, shift: false, platform: false }, files: [] }, parts: [] }]);
 
   calls.length = 0;
   listeners.get("drop")(dirDrop());
@@ -946,7 +984,7 @@ test("input autofill hints are set, changed and cleared on both field kinds", ()
   }
 });
 
-test("input autoCorrect sets spellcheck and the autocorrect attribute on both field kinds", () => {
+test("input spellCheck controls spellcheck while autoCorrect controls the autocorrect attribute on both field kinds", () => {
   const { player } = fakePlayer();
   const attrs = new Map();
   const field = {
@@ -960,12 +998,18 @@ test("input autoCorrect sets spellcheck and the autocorrect attribute on both fi
   for (const multiline of [false, true]) {
     field.tagName = multiline ? "TEXTAREA" : "INPUT";
     for (const autoCorrect of [true, false, true]) {
-      player.op_in(["in", 1, { multiline, autoCorrect }, null]);
+      player.op_in(["in", 1, { multiline, autoCorrect, spellCheck: autoCorrect }, null]);
       assert.equal(field.spellcheck, autoCorrect);
       assert.equal(attrs.get("autocorrect"), autoCorrect ? "on" : "off");
     }
+    player.op_in(["in", 1, { multiline, autoCorrect: false, spellCheck: true }, null]);
+    assert.equal(field.spellcheck, true);
+    assert.equal(attrs.get("autocorrect"), "off");
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false }, null]);
+    assert.equal(field.spellcheck, false);
+    assert.equal(attrs.get("autocorrect"), "on");
     // A password shown as plain text is never corrected, whatever autoCorrect says.
-    player.op_in(["in", 1, { multiline, autoCorrect: true, autoComplete: "current-password" }, null]);
+    player.op_in(["in", 1, { multiline, autoCorrect: true, spellCheck: false, autoComplete: "current-password" }, null]);
     assert.equal(field.spellcheck, false);
     assert.equal(attrs.get("autocorrect"), "off");
   }
@@ -1084,6 +1128,72 @@ test("view and field ARIA write only changed attributes", () => {
   player.updateAria(el);
   assert.deepEqual(el.writes, []);
   assert.deepEqual(field.writes, []);
+});
+
+/** What a view says of `aria-pressed` and `aria-selected` as its props change. */
+function pressedAndSelected(own = {}) {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    ...own,
+  };
+  return (props) => {
+    el._props = props;
+    player.updateAria(el);
+    return [attrs.get("aria-pressed") ?? null, attrs.get("aria-selected") ?? null];
+  };
+}
+
+test("a selected button is aria-pressed, and says it is not once it has been", () => {
+  // Every role that is ARIA's button, and a pressable view, a button without one.
+  for (const [role, own] of [["button"], ["togglebutton"], ["imagebutton"], ["keyboardkey"], ["none", { _button: true }]]) {
+    const aria = pressedAndSelected(own);
+    assert.deepEqual(aria({ role }), [null, null], `${role}: never selected, no toggle button`);
+    assert.deepEqual(aria({ role, selected: true }), ["true", null], role);
+    assert.deepEqual(aria({ role }), ["false", null], role);
+    assert.deepEqual(aria({ role, selected: true }), ["true", null], role);
+    // What the app says of `pressed` wins.
+    assert.deepEqual(aria({ role, selected: true, pressed: "false" }), ["false", null], role);
+    assert.deepEqual(aria({ role, pressed: "mixed" }), ["mixed", null], role);
+  }
+});
+
+test("a role that can be selected keeps aria-selected", () => {
+  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "radio", "link", "none"]) {
+    const aria = pressedAndSelected();
+    assert.deepEqual(aria({ role, selected: true }), [null, "true"], role);
+    assert.deepEqual(aria({ role }), [null, null], role);
+  }
+  // A view that is a button no more is no toggle button when it is one again.
+  const aria = pressedAndSelected();
+  assert.deepEqual(aria({ role: "button", selected: true }), ["true", null]);
+  assert.deepEqual(aria({ role: "tab", selected: true }), [null, "true"]);
+  assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a pagination's page is the current one, no toggle button", () => {
+  const aria = pressedAndSelected();
+  assert.deepEqual(aria({ role: "button", selected: true, current: "page" }), [null, null]);
+  assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a button that opens something is selected while that is open, no toggle button", () => {
+  // A popup's trigger, with and without `expanded`, and a disclosure.
+  for (const [shut, open] of [
+    [{ hasPopup: true, expanded: false }, { hasPopup: true, expanded: true }],
+    [{ hasPopup: true }, { hasPopup: true }],
+    [{ expanded: false }, { expanded: true }],
+  ]) {
+    const aria = pressedAndSelected();
+    assert.deepEqual(aria({ role: "button", ...shut }), [null, null]);
+    assert.deepEqual(aria({ role: "button", ...open, selected: true }), [null, null]);
+    assert.deepEqual(aria({ role: "button", ...shut }), [null, null]);
+    const pressed = { role: "button", ...open, selected: true, pressed: "true" };
+    assert.deepEqual(aria(pressed), ["true", null], "the app says so");
+  }
 });
 
 test("an invalid view is aria-invalid, and so is the field of an input", () => {
@@ -1229,6 +1339,39 @@ test("a run style's font is the font its CSS starts with, as the engine wrote it
   assert.equal(cssFont("font:400 13px sans-serif"), "400 13px sans-serif");
   assert.equal(cssFont("color:red;font:400 13px sans-serif;"), null);
   assert.equal(cssFont(undefined), null);
+});
+
+test("a run of a justified line spreads its spaces, on the page and in a picture of it", () => {
+  const { player } = fakePlayer();
+  const span = {
+    style: {},
+    children: [],
+    textContent: "a b",
+    classList: { contains: (name) => name === "nsh-run" },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
+  };
+  const host = { children: [span] };
+  const drawn = [];
+  const cx = new Proxy({}, {
+    get: (own, name) => name === "measureText" ? () => ({ fontBoundingBoxAscent: 8 })
+      : name === "fillText" ? (text) => drawn.push([text, own.wordSpacing]) : () => {},
+  });
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => ({
+    display: "block", opacity: "1", visibility: "visible", backgroundColor: "transparent", borderTopWidth: "0px",
+  });
+  player.paintGen = 0;
+  player.paintReset = 0;
+  try {
+    player.placeRun(span, null, 0, 0, null, 7.5);
+    player.paintTree(cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    // The span of a line that is not spread any more.
+    player.placeRun(span, null, 0, 0, null);
+    player.paintTree(cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.deepEqual(drawn, [["a b", "7.5px"], ["a b", "0px"]]);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
 });
 
 test("a batch measures the line baselines its runs need at once, before it changes the page", () => {
@@ -1577,7 +1720,10 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   const { player } = fakePlayer();
   const el = { _id: 2, insertBefore() {} };
   player.views = new Map([[2, el]]);
+  let requests = 0;
+  player.wasm.nsh_feature_gpu = () => { requests++; };
   player.op_gpu(["gpu", 2, true]);
+  assert.equal(requests, 1);
   player.stop();
   player.stop();
   assert.equal(removed, 1);
@@ -1755,6 +1901,154 @@ test("a host reply for an app that was replaced is dropped", async () => {
   assert.deepEqual(sent, []);
 });
 
+/** The tabs the browser was asked for (`window.open`) and what the console warned of, until the test ends. */
+function browserTabs(t, { blocked = false } = {}) {
+  const tabs = [];
+  const warned = [];
+  const { window, console: { warn } } = globalThis;
+  globalThis.window = { open: (...args) => { tabs.push(args); return blocked ? null : {}; } };
+  console.warn = (...args) => warned.push(args);
+  t.after(() => {
+    console.warn = warn;
+    if (window === undefined) delete globalThis.window;
+    else globalThis.window = window;
+  });
+  return { tabs, warned };
+}
+
+/** An app on a page with `host`; `open` is its `openUrl`: the command, in a batch an engine call applies. */
+function openingApp(host) {
+  const { player, sent } = fakePlayer(host === undefined ? {} : { host });
+  Object.assign(player, { app: 1, views: new Map() });
+  const open = (url) => player.call(() => player.op_cmd(["cmd", 1, "openUrl", 7, url]));
+  return { player, sent, open };
+}
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("a URL the page's host takes counts as opened, and the browser opens nothing", (t) => {
+  const { tabs } = browserTabs(t);
+  const host = {
+    routed: [],
+    openUrl(url) {
+      this.routed.push(url);
+      return true;
+    },
+  };
+  const { sent, open } = openingApp(host);
+  open("lb://quote/AAPL");
+  assert.deepEqual(host.routed, ["lb://quote/AAPL"]);
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host takes by a promise counts as opened once it resolves", async (t) => {
+  const { tabs } = browserTabs(t);
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("lb://quote/AAPL");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(true);
+  await settled();
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  assert.deepEqual(tabs, []);
+});
+
+test("a URL the page's host declines opens in the browser in the same task", (t) => {
+  const { tabs } = browserTabs(t);
+  // Only `true` takes a URL.
+  for (const answer of [false, undefined, null, 1, "yes", {}]) {
+    const { sent, open } = openingApp({ openUrl: () => answer });
+    open("https://example.com/a");
+    // Without an `await`: a browser refuses a tab long after the press.
+    assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+});
+
+test("a URL the page's host declines by a promise opens in the browser once it resolves", async (t) => {
+  const { tabs } = browserTabs(t, { blocked: true });
+  let answer;
+  const { sent, open } = openingApp({ openUrl: () => new Promise((resolve) => (answer = resolve)) });
+  open("https://example.com/a");
+  await settled();
+  assert.deepEqual([sent, tabs], [[], []]);
+  answer(false);
+  await settled();
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+  // The browser's answer: it blocked the tab.
+  assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: false }]]);
+});
+
+test("a page's host that fails to open a URL is reported, and the browser opens it", async (t) => {
+  const { tabs, warned } = browserTabs(t);
+  const error = new Error("boom");
+  const throwing = openingApp({ openUrl() { throw error; } });
+  throwing.open("https://example.com/a");
+  assert.deepEqual(warned.splice(0), [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs.splice(0), [["https://example.com/a", "_blank"]]);
+  assert.deepEqual(throwing.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  const rejecting = openingApp({ openUrl: () => Promise.reject(error) });
+  rejecting.open("https://example.com/b");
+  await settled();
+  assert.deepEqual(warned, [["[nsh] host.openUrl:", error]]);
+  assert.deepEqual(tabs, [["https://example.com/b", "_blank"]]);
+  assert.deepEqual(rejecting.sent, [["onOpenUrl", { id: 7, opened: true }]]);
+});
+
+test("a URL of an app replaced while the page's host decides is neither answered nor opened", async (t) => {
+  const { tabs } = browserTabs(t);
+  for (const decide of [() => true, () => false, () => { throw new Error("late"); }]) {
+    // The page runs another app in its place, then answers: at once, or by a promise.
+    const replacing = openingApp({ openUrl() { replacing.player.app = 2; return decide(); } });
+    replacing.open("https://example.com/a");
+    const waiting = openingApp({ openUrl: () => settled().then(decide) });
+    waiting.open("https://example.com/b");
+    waiting.player.app = 2;
+    await settled();
+    assert.deepEqual([replacing.sent, waiting.sent, tabs], [[], [], []]);
+  }
+});
+
+test("the page's host is asked about a URL once the engine call that opened it finished", (t) => {
+  const { tabs } = browserTabs(t);
+  let running = false;
+  const asked = [];
+  const { player } = openingApp({ openUrl: () => { asked.push(running); } });
+  // The page may run another app then, which stops the engine.
+  player.call(() => {
+    running = true;
+    player.op_cmd(["cmd", 1, "openUrl", 7, "https://example.com/a"]);
+    running = false;
+  });
+  assert.deepEqual(asked, [false]);
+  assert.deepEqual(tabs, [["https://example.com/a", "_blank"]]);
+});
+
+test("a page that runs another app over a URL is not asked about the replaced app's next one", (t) => {
+  const { tabs } = browserTabs(t);
+  const asked = [];
+  const { player, sent } = openingApp({ openUrl(url) { asked.push(url); player.app = 2; return true; } });
+  // One batch opens both.
+  player.call(() => {
+    player.op_cmd(["cmd", 1, "openUrl", 7, "lb://quote/AAPL"]);
+    player.op_cmd(["cmd", 1, "openUrl", 8, "lb://quote/TSLA"]);
+  });
+  assert.deepEqual([asked, sent, tabs], [["lb://quote/AAPL"], [], []]);
+});
+
+test("a page whose host takes no URLs leaves them to the browser", (t) => {
+  const { tabs, warned } = browserTabs(t);
+  for (const host of [undefined, { call() {} }]) {
+    const { sent, open } = openingApp(host);
+    open("mailto:help@example.com");
+    assert.deepEqual(tabs.splice(0), [["mailto:help@example.com", "_blank"]]);
+    assert.deepEqual(sent, [["onOpenUrl", { id: 7, opened: true }]]);
+  }
+  assert.deepEqual(warned, []);
+});
+
 test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   let answer;
@@ -1859,6 +2153,64 @@ test("a notification press for a replaced app is dropped", () => {
     shown[1].onclick();
     assert.deepEqual(sent, [["onNotification", { pressed: "new" }]]);
   } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("a notification's icon is loaded from where the app's files are", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const icons = [];
+  globalThis.window = {
+    Notification: class {
+      static permission = "granted";
+      constructor(_title, options) {
+        icons.push(options.icon);
+      }
+    },
+  };
+  try {
+    const { player } = fakePlayer();
+    player.asset = (uri) => uri.replace("asset:/", "https://app.example/assets/");
+    player.showNotification(1, "a", "A", "", false, "asset:/ada.png");
+    player.showNotification(2, "b", "B", "", false, null);
+    assert.deepEqual(icons, ["https://app.example/assets/ada.png", undefined]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("an in-memory icon stays until its notification shows", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const shown = [];
+  globalThis.window = {
+    Notification: class {
+      static permission = "granted";
+      constructor() {
+        shown.push(this);
+      }
+    },
+  };
+  const revoke = URL.revokeObjectURL;
+  const revoked = [];
+  URL.revokeObjectURL = (url) => revoked.push(url);
+  try {
+    const { player } = fakePlayer();
+    player.inlineImages = new Map([["blob:key", "blob:image"]]);
+    player.svgTexts = new Map();
+    player.coloredSvgs = new Map();
+    player.showNotification(1, "a", "A", "", false, "blob:key");
+    // The core let go of the bytes: `release_image`.
+    player.inlineImages.delete("blob:key");
+    player.forgetInlineUrl("blob:image");
+    assert.deepEqual(revoked, [], "the browser has not loaded it yet");
+    shown[0].onshow();
+    assert.deepEqual(revoked, ["blob:image"]);
+    shown[0].onclose();
+    assert.deepEqual(revoked, ["blob:image"], "once");
+  } finally {
+    URL.revokeObjectURL = revoke;
     if (saved) Object.defineProperty(globalThis, "window", saved);
     else delete globalThis.window;
   }
@@ -1993,9 +2345,9 @@ test("a native pan with a way starts only that way, and its start says where it 
   for (const [dx, started] of [[30, true], [-30, false]]) {
     const { player } = fakePlayer();
     const sent = [];
-    const pan = { _id: 12, _props: { panActivation: [null, null, null, null, "right", null] } };
+    const pan = { _id: 12, _gestures: { pan: 1 }, _props: { panActivation: [null, null, null, null, "right", null] } };
     player.pointers = new Map([[7, {
-      pan, touchPath: [], states: [], mode: null, gate: null, gateState: 0,
+      pan: null, pans: [{ el: pan, scrolls: null }], touchPath: [], states: [], mode: null, gate: null, gateState: 0,
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
     }]]);
     player.point = (e) => [e.x, e.y];
@@ -2007,8 +2359,21 @@ test("a native pan with a way starts only that way, and its start says where it 
     player.pointerMove({ pointerId: 7, x: 10 + dx, y: 20, preventDefault() {} });
     assert.equal(sent.length > 0, started);
     if (started) assert.deepEqual(sent[0], [12, 0, 0, 0, 0, 0, 10, 20]);
-    else assert.equal(player.pointers.get(7).pan, null);
+    else assert.deepEqual(player.pointers.get(7).pans, []);
   }
+});
+
+test("a responder that takes the touches while a scroll bar is held leaves the bar's drag alone", () => {
+  const { player } = fakePlayer();
+  const scroll = { _id: 3, style: {}, scrollLeft: 0, scrollTop: 40 };
+  player.pointers = new Map();
+  player.viewOf = () => scroll;
+  player.ancestors = () => [scroll];
+  player.barHit = () => true;
+  player.drive = player.scrollEvent = player.showBar = () => {};
+  assert.equal(player.grabBar({ pointerId: 7, target: scroll, clientX: 0, clientY: 10, preventDefault() {} }), true);
+  player.blockPans({ _id: 4 });
+  assert.equal(player.pointers.get(7).mode, "bar");
 });
 
 test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
@@ -2358,6 +2723,140 @@ test("Tab stops are the pressables and the focusable views, pressable or not", (
   assert.equal(chart.hasAttribute("tabindex"), false);
   assert.equal(chart.blurred, true);
   delete globalThis.document;
+});
+
+test("native links with focusable=false or hidden=true stay out of Tab order until re-enabled", () => {
+  const savedDocument = globalThis.document;
+  const createElement = (tag) => {
+    const el = fakeElement(tag);
+    if (tag !== "a") return el;
+    return Object.create(el, {
+      isConnected: { value: true },
+      closest: { value: () => null },
+      focus: { value() { document.activeElement = this; } },
+      blur: { value() { this.blurred = true; if (document.activeElement === this) document.activeElement = null; } },
+      matches: {
+        value: (selector) => selector === ":focus-visible" || (selector.includes("a[href]") && el.hasAttribute("href")),
+      },
+    });
+  };
+  globalThis.document = { activeElement: null, createElement };
+  try {
+    const { player } = fakePlayer();
+    const classes = () => ({ toggle() {}, remove() {} });
+    const stop = (el) => (el.hasAttribute("tabindex") ? el.tabIndex : null);
+    player.updateAria = () => {};
+    player.updateTouchAction = () => {};
+    player.placeFrame = () => {};
+    player.readingChanged = () => {};
+    player.caretMoved = () => {};
+    Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set() });
+
+    const parent = Object.assign(focusView(false, {}), { _id: 1, _props: {}, parentElement: null });
+    player.root = parent;
+    const panel = Object.assign(focusView(false, {}), { _id: 2, _props: {}, parentElement: parent });
+
+    const link = Object.assign(focusView(true, {}), {
+      _id: 3,
+      _kind: "view",
+      _frame: [0, 0, 120, 32],
+      parentElement: panel,
+      tagName: "A",
+      classList: classes(),
+      matches: (selector) => selector.includes("a[href]"),
+      focus() { this.focused = true; },
+    });
+    player.views.set(3, link);
+
+    player.updateFocusable(link);
+    assert.equal(stop(link), 0, "enabled link");
+
+    // Disabling focus while focused blurs it and sets tabindex=-1 instead of removing it.
+    document.activeElement = link;
+    link._props = { focusable: false };
+    player.updateFocusable(link);
+    assert.equal(stop(link), -1, "focusable=false link");
+    assert.equal(link.blurred, true, "focused link blurs when focusable becomes false");
+    document.activeElement = null;
+
+    // focusPressable skips a link with tabindex=-1.
+    link.focused = false;
+    player.focusPressable(link);
+    assert.equal(link.focused, false, "focusPressable skips focusable=false link");
+
+    // Remains tabindex=-1 across hiding/showing by frame size and disabled/enabled ancestor toggles.
+    panel.querySelectorAll = () => [link, nativeButton];
+    player.op_f([0, 3, 0, 0, 0, 0]);
+    assert.equal(stop(link), -1, "zero-size focusable=false link");
+    player.op_f([0, 3, 0, 0, 120, 32]);
+    assert.equal(stop(link), -1, "restored-size focusable=false link");
+
+    const nativeButton = Object.assign(focusView(false, {}), {
+      _id: 4,
+      _props: {},
+      _frame: [0, 40, 100, 32],
+      parentElement: panel,
+      tagName: "BUTTON",
+      matches: (selector) => selector.includes("button"),
+    });
+    player.updateFocusable(nativeButton);
+    assert.equal(stop(nativeButton), null, "native button keeps no tabindex by default");
+
+    panel._props = { disabled: true };
+    player.keysOffChanged(panel);
+    assert.equal(stop(link), -1, "focusable=false link under disabled panel");
+    assert.equal(stop(nativeButton), -1, "native button under disabled panel");
+
+    panel._props = {};
+    player.keysOffChanged(panel);
+    assert.equal(stop(link), -1, "focusable=false link stays -1 after panel re-enabled");
+    assert.equal(stop(nativeButton), null, "native button removes tabindex after panel re-enabled");
+
+    // hidden=true also sets tabindex=-1.
+    link._props = { hidden: true };
+    player.updateFocusable(link);
+    assert.equal(stop(link), -1, "hidden link");
+
+    // Re-enabling restores tabindex=0.
+    link._props = {};
+    player.updateFocusable(link);
+    assert.equal(stop(link), 0, "re-enabled link");
+    link._props = { focusable: false };
+    player.updateFocusable(link);
+    assert.equal(stop(link), -1);
+    link._props = { focusable: true };
+    player.updateFocusable(link);
+    assert.equal(stop(link), 0, "explicitly focusable link");
+
+    // op_e + op_vp + retag flow for a Link with href.
+    const rawLink = fakeElement("div", { class: "nsh-v" });
+    Object.assign(rawLink, { _id: 6, _kind: "view", _events: new Set(), _frame: [0, 0, 120, 32] });
+    player.views.set(6, rawLink);
+    player.op_e([, 6, ["onPress"]]);
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false }]);
+    const retagged = player.view(6);
+    assert.equal(retagged.localName, "a");
+    assert.equal(stop(retagged), -1, "retagged link with focusable=false");
+    player.op_vp([, 6, { role: "link", href: "/docs" }]);
+    assert.equal(stop(retagged), 0, "retagged link re-enabled");
+    player.op_vp([, 6, { role: "link", href: "/docs", hidden: true }]);
+    assert.equal(stop(retagged), -1, "retagged link hidden");
+
+    // Screen-reader focus (a11yFocus) stays on a focusable=false link across prop updates.
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false }]);
+    assert.equal(stop(retagged), -1);
+    document.activeElement = null;
+    player.op_cmd([0, 6, "a11yFocus"]);
+    assert.equal(document.activeElement, retagged, "a11yFocus focuses focusable=false link");
+    assert.equal(stop(retagged), -1, "a11yFocus keeps tabindex=-1");
+    retagged.blurred = false;
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false, label: "Docs updated" }]);
+    assert.equal(document.activeElement, retagged, "a11yFocus survives prop update with new label");
+    assert.equal(retagged.blurred, false, "a11yFocus link is not blurred on prop update");
+    assert.equal(stop(retagged), -1, "updated focusable=false link stays out of Tab order");
+  } finally {
+    globalThis.document = savedDocument;
+  }
 });
 
 test("only a view that takes presses is a Tab stop; one that hears its press going down is none", () => {
@@ -4419,6 +4918,48 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
   }
 });
 
+test("a WebSocket whose peer keeps sending while the app does not read is closed", async () => {
+  const { player } = fakePlayer();
+  let socket;
+  const saved = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    protocol = "";
+    closed = 0;
+    constructor() { socket = this; }
+    close() { this.closed++; }
+  };
+  const kinds = [];
+  player.wasm.nsh_websocket_event = (id, kind, p, l, code) => {
+    kinds.push(kind === 4 ? `4:${code}` : `${kind}`);
+    if (kinds.length === 1) player.websocketPause(id, true);
+    return -1;
+  };
+  try {
+    player.wasm.nsh_alloc = () => 0;
+    player.wasm.memory.buffer = new ArrayBuffer(16 * 1024 * 1024);
+    for (const [data, count] of [[new ArrayBuffer(8 * 1024 * 1024), 8], ["a".repeat(4 * 1024 * 1024), 8], ["", 262145]]) {
+      kinds.length = 0;
+      player.websocketStart(1, { url: "ws://example.test/", protocols: [] });
+      socket.onopen();
+      let held = 0;
+      while (socket.onmessage && held <= count) { socket.onmessage({ data }); held++; }
+      assert.equal(held, count, "messages until the socket closed");
+      assert.equal(socket.closed, 1);
+      assert.equal(player.websockets.get(1).nshHold.events.length, count + 1);
+      // The app reads again: what came first, then the error and the end.
+      player.websocketPause(1, false);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(player.websockets.get(1).nshHold.events.length, 0);
+      assert.deepEqual(kinds.slice(-3), [typeof data === "string" ? "1" : "2", "3", "4:1008"]);
+      assert.equal(kinds.length, count + 2);
+      player.websocketCancel(1);
+    }
+  } finally {
+    clearTimeout(player.timer);
+    globalThis.WebSocket = saved;
+  }
+});
+
 test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
   const original = globalThis.Audio;
   t.after(() => { globalThis.Audio = original; });
@@ -4550,6 +5091,8 @@ function shaderPlayer({ gl = { isContextLost: () => false }, program = () => ({}
     shaderDirty() {},
     pictureCanvas: () => ({ canvas: {}, cx: {} }),
     paintHost() {},
+    watchPaint() {},
+    turned: () => false,
     zoomOf: () => 1,
     shaderGl: () => gl,
     shaderProgram: (_gl, layer) => program(layer),
@@ -4569,6 +5112,31 @@ function withCanvases(f) {
     globalThis.document = document;
   }
 }
+
+test("one failed GPU load notifies the runtime once and a replacement renderer can retry", async (t) => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu: {} } });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  });
+  t.mock.method(console, "warn", () => {});
+  const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
+  player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
+  let failures = 0;
+  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  const canvas = {};
+  player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.op_gpu(["gpu", 3, true]);
+  await assert.rejects(player.sideLoads.get("nsh_feature_gpu"), /HTTP 503/);
+  assert.equal(failures, 1);
+  player.op_gpu(["gpu", 2, true]);
+  await player.sideLoads.get("nsh_feature_gpu");
+  assert.deepEqual(compiled, ["gpu.wasm", "gpu.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+  assert.equal(player.view(2)._gpuCanvas, canvas);
+});
 
 test("two players can mount GPU canvases with the same view id", (t) => {
   const { document, ResizeObserver } = globalThis;
@@ -4732,17 +5300,38 @@ test("a page shader that cannot draw leaves the change to the page's own transit
 function withLosableContext(player, f) {
   const context = { lost: false, listeners: {} };
   const gl = new Proxy({ isContextLost: () => context.lost }, { get: (gl, name) => (name in gl ? gl[name] : () => {}) });
-  const saved = [globalThis.OffscreenCanvas, console.warn];
-  globalThis.OffscreenCanvas = class {
-    getContext = () => gl;
-    addEventListener = (type, listener) => (context.listeners[type] = listener);
-  };
+  const { warn } = console;
+  const { OffscreenCanvas } = globalThis;
   console.warn = () => {};
+  // Firefox reads one back for each copy to a view.
+  globalThis.OffscreenCanvas = class {
+    constructor() {
+      assert.fail("the shared context is on an OffscreenCanvas");
+    }
+  };
   delete player.shaderGl;
+  const { shaderGl } = player;
+  // Its canvas is the first element it makes.
+  player.shaderGl = function () {
+    if (this._shaderGl !== undefined) return this._shaderGl;
+    const { document } = globalThis;
+    globalThis.document = {
+      createElement: () => ({
+        getContext: () => gl,
+        addEventListener: (type, listener) => (context.listeners[type] = listener),
+      }),
+    };
+    try {
+      return shaderGl.call(this);
+    } finally {
+      globalThis.document = document;
+    }
+  };
   try {
     f(context);
   } finally {
-    [globalThis.OffscreenCanvas, console.warn] = saved;
+    globalThis.OffscreenCanvas = OffscreenCanvas;
+    console.warn = warn;
   }
 }
 
@@ -4821,6 +5410,16 @@ test("going back with animation \"none\" and no shader that runs leaves at once"
   player.goBack(top);
   assert.equal(top.style.visibility, "hidden");
   assert.ok(sent.some(([name]) => name === "onDismiss"), "dismissed at once");
+});
+
+test("a page going back lets go of the scroll a view in it hears", () => {
+  const { player, stack } = stackPlayer(false);
+  screenOf(stack, 2, "default");
+  const row = {};
+  const top = Object.assign(screenOf(stack, 4, "none"), { contains: (el) => el === row });
+  player.wheelHeard = { el: row, takes: false, t: 0 };
+  player.goBack(top);
+  assert.equal(player.wheelHeard, null);
 });
 
 test("a page the browser went back from with its own motion leaves at once", (t) => {
@@ -5170,11 +5769,12 @@ test("a touch on a zoomable view stops the pan glide it lands on, ending its mom
     player.drive(view, 1);
     player.glide(view, 0, -2000);
     assert.equal(pending(), 1, "the glide's frame");
+    assert.equal(player.frameSteps.size, 1);
     player.pointerDown({
       pointerId: 1, pointerType: "touch", button: 0, isPrimary: true,
       clientX: 10, clientY: 10, target: view, preventDefault() {},
     });
-    assert.equal(pending(), 0, "the touch stops the glide's frame");
+    assert.equal(player.frameSteps.size, 0, "the touch stops the glide's frame");
     const top = view.scrollTop;
     frame(performance.now() + 16);
     assert.equal(view.scrollTop, top, "the content does not move on under the finger");
@@ -5503,6 +6103,229 @@ test("frameRate limits only time-driven shader frames", () => {
   }
 });
 
+/**
+ * Runs `f` with a player whose shaders draw: `mount(role, animated)` adds a
+ * view with one animated uniform, `drawn` lists each draw as `[view, uniform]`,
+ * `frames` the animation frames asked for, and `run(t)` runs those asked for
+ * before `t`, to the end of their microtasks.
+ */
+async function withShaderFrames(f) {
+  const { gl } = sizedGl();
+  const { player } = shaderPlayer({ gl, program: drawingProgram });
+  delete player.shaderDirty;
+  player.size = [200, 100];
+  const drawn = [];
+  const { drawShader } = player;
+  player.drawShader = function (el, t) {
+    drawn.push([el, new Float32Array(el._shader.words.buffer)[0]]);
+    return drawShader.call(this, el, t);
+  };
+  const mount = (role = 0, animated = false) => {
+    const el = sizedView(100, 50, role);
+    Object.assign(el, { classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, getBoundingClientRect() {} });
+    Object.assign(el._shader, { dirty: false, fresh: [], words: new Uint32Array(1) });
+    Object.assign(el._shader.layer, { animated, slots: [[0, 0]] });
+    player.shaderViews.add(el);
+    return el;
+  };
+  let frames = [];
+  const saved = [globalThis.requestAnimationFrame, globalThis.devicePixelRatio];
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.devicePixelRatio = 1;
+  const run = async (t) => {
+    const due = frames;
+    frames = [];
+    for (const callback of due) callback(t);
+    await task();
+  };
+  try {
+    await f({ player, mount, drawn, run, asked: () => frames.length });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
+  }
+}
+
+test("a shader draws what the engine's frame writes in that frame, once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const still = mount();
+    let value = 0;
+    // A spring: it moves a uniform twice in a batch, and wants more frames.
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(still, 0, value + 0.5);
+      player.shaderSlot(still, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    player.requestFrame();
+    for (let i = 1; i <= 3; i++) {
+      await run(i * 16);
+      assert.deepEqual(drawn.splice(0), [[still, i]], `frame ${i}`);
+    }
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a shader that runs all the time draws once a frame, after the engine", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const runs = mount(0, true);
+    let value = 0;
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(runs, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    // The shader asked for its frame before the animation starts.
+    player.shaderDirty(runs);
+    await run(0);
+    drawn.length = 0;
+    player.requestFrame();
+    for (let i = 1; i <= 5; i++) await run(i * 16);
+    assert.deepEqual(drawn.map(([, v]) => v), [1, 2, 3, 3, 3]);
+  });
+});
+
+test("what a view's observer marks after the engine's frame draws in that frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const effect = mount();
+    player.wasm.nsh_frame = () => {
+      // As a `MutationObserver` runs, once the callback is over.
+      queueMicrotask(() => player.shaderDirty(effect));
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("the player's own motions step before the engine and the shaders, whichever asked first", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    const order = [];
+    player.wasm.nsh_frame = () => (order.push("engine"), -1);
+    player.requestFrame();
+    const el = { scrollLeft: 0, scrollTop: 0 };
+    const step = () => {
+      order.push("step");
+      player.shaderSlot(view, 0, 7);
+      if (order.length < 4) player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    player.dropStep(player.askStep(el, () => order.push("dropped")));
+    await run(16);
+    assert.deepEqual(order, ["step", "engine"]);
+    assert.deepEqual(drawn.splice(0), [[view, 7]], "drawn in the frame, once");
+    assert.equal(asked(), 1, "a step asked for in a frame runs in the next");
+    await run(32);
+    await run(48);
+    assert.deepEqual(order, ["step", "engine", "step", "step"], "without the engine");
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a motion's offsets are read only where a shader may show them", async () => {
+  await withShaderFrames(async ({ player, mount, run }) => {
+    let reads = 0;
+    const el = { get scrollLeft() { return reads++, 0; }, get scrollTop() { return reads++, 0; } };
+    player.askStep(el, () => {});
+    await run(16);
+    assert.equal(reads, 0, "reading them may lay the page out");
+    mount();
+    player.askStep(el, () => {});
+    await run(32);
+    assert.equal(reads, 4);
+  });
+});
+
+test("a motion that throws leaves the others, the engine and the shaders their frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    const ran = [];
+    player.wasm.nsh_frame = () => (ran.push("engine"), -1);
+    player.requestFrame();
+    player.askStep({}, () => { throw new Error("moved wrong"); });
+    player.askStep({}, () => { ran.push("other"); player.shaderSlot(view, 0, 1); });
+    await assert.rejects(run(16), /moved wrong/);
+    await task();
+    assert.deepEqual(ran, ["other", "engine"]);
+    assert.equal(drawn.length, 1);
+    player.askStep({}, () => ran.push("later"));
+    await run(32);
+    assert.equal(ran.at(-1), "later");
+  });
+});
+
+test("an app's motions stop with it", async () => {
+  await withShaderFrames(async ({ player, run }) => {
+    let steps = 0;
+    const el = {};
+    const step = () => {
+      steps++;
+      player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    await run(16);
+    player.stop();
+    await run(32);
+    assert.equal(steps, 1, "none of its steps reaches the next app");
+  });
+});
+
+test("a shader changed outside a frame waits for the next one", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    // Pointer moves: several between two frames.
+    for (const v of [1, 2, 3]) player.shaderSlot(view, 0, v);
+    await task();
+    assert.deepEqual(drawn, []);
+    assert.equal(asked(), 1);
+    await run(16);
+    assert.deepEqual(drawn, [[view, 3]]);
+    // One out of sight draws nothing, and asks for nothing more.
+    view._shaderVisible = false;
+    player.shaderSlot(view, 0, 4);
+    await run(32);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("a transition the engine's frame starts draws its first frame once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const change = mount(2);
+    player.view = () => change;
+    player.paintInputs = (el) => (el._shader.stale = 0);
+    player.wasm.nsh_frame = () => {
+      player.op_sht(["sht", 1, 1e6]);
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1, "in the frame it starts");
+    await run(32);
+    assert.equal(drawn.length, 2, "and it goes on in the next");
+  });
+});
+
+test("an app that stops leaves the frame its shaders asked for", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    let stepped = 0;
+    player.wasm.nsh_frame = () => (stepped++, -1);
+    player.requestFrame();
+    player.shaderDirty(view);
+    // What `stop` does with the engine's.
+    player.frame = false;
+    await run(16);
+    assert.equal(stepped, 0);
+    assert.equal(drawn.length, 1);
+    player.shaderDirty(view);
+    await run(32);
+    assert.equal(drawn.length, 2, "later changes still draw");
+  });
+});
+
 test("a screen effect over an animated shader asks for one shader frame at a time", () => {
   const { gl } = sizedGl();
   const { player } = shaderPlayer({ gl, program: drawingProgram });
@@ -5706,6 +6529,146 @@ test("paintTree draws CSS outlines and non-uniform per-side borders", () => {
   ]);
 });
 
+test("canvas icons share a timer and start only a batch per frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (el) => started.push(el);
+    const icons = Array.from({ length: 80 }, (_, id) => ({ id }));
+    for (const icon of icons) player.queueStill(icon);
+    const changing = icons[0];
+    const removed = icons[1];
+    now = 250;
+    player.cancelStill(changing);
+    player.queueStill(changing);
+    player.cancelStill(removed);
+    now = 500;
+    t.mock.timers.tick(500);
+    assert.equal(pending(), 1);
+    frame(now);
+    assert.ok(started.length > 0 && started.length < 78);
+    for (let i = 0; i < icons.length && pending(); i++) frame(now);
+    assert.deepEqual(started, icons.slice(2));
+    now = 750;
+    t.mock.timers.tick(250);
+    frame(now);
+    assert.equal(started.at(-1), changing, "the redrawn icon gets its full rest");
+
+    player.queueStill(changing);
+    t.mock.timers.tick(500);
+    assert.equal(pending(), 1);
+    player.stop();
+    assert.equal(pending(), 0);
+  });
+});
+
+test("a slow canvas readback leaves the remaining icons for another frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (icon) => {
+      started.push(icon.id);
+      now += icon.cost;
+    };
+    for (const [id, cost] of [2, 2, 9, 1].entries()) player.queueStill({ id, cost });
+    now = 500;
+    t.mock.timers.tick(500);
+    frame(now);
+    assert.deepEqual(started, [0, 1], "yield when the readbacks use up the frame budget");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2], "one expensive readback still makes progress");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2, 3]);
+    assert.equal(pending(), 0);
+  });
+});
+
+test("a canvas icon ignores a late read or decode and stays live on failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { player } = fakePlayer();
+  const { document, devicePixelRatio, FileReader } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, devicePixelRatio, FileReader }));
+  globalThis.devicePixelRatio = 2;
+  const reads = [], decodes = [];
+  globalThis.FileReader = class {
+    readAsDataURL() {
+      this.result = "data:image/png;base64,AAAA";
+      reads.push(this);
+    }
+  };
+  globalThis.document = {
+    createElement: () => ({ decode: () => new Promise((resolve, reject) => decodes.push({ resolve, reject })) }),
+  };
+  const cx = new Proxy({}, { get: () => () => {} });
+  const icon = { _slots: [], _ops: [["fillRect", 0, 0, 8, 8]], _frame: [0, 0, 16, 16] };
+  const canvas = icon._canvas = {
+    parentNode: icon, isConnected: true, getContext: () => cx,
+    toBlob: (done) => done(new Blob(["icon"])), replaceWith: t.mock.fn(),
+  };
+  const draw = async (ms = 500) => {
+    player.draw(icon);
+    now += ms;
+    panFrames(({ frame }) => {
+      t.mock.timers.tick(ms);
+      frame(now);
+    });
+    await Promise.resolve();
+  };
+  for (let i = 0; i < 4; i++) await draw(250);
+  assert.equal(reads.length, 0);
+  await draw();
+  await draw();
+  reads[0].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 0, "a late read cannot start decoding");
+  reads[1].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 1);
+  await draw();
+  reads[2].onload();
+  await Promise.resolve();
+  decodes[0].resolve();
+  await Promise.resolve();
+  assert.ok(icon._settling, "a late decode leaves the newer job alone");
+  decodes[1].reject(new Error("blocked image"));
+  await Promise.resolve();
+  assert.equal(icon._settling, null);
+  await draw();
+  reads[3].onerror();
+  await Promise.resolve();
+  assert.equal(icon._settling, null);
+  assert.equal(canvas.replaceWith.mock.callCount(), 0);
+  assert.equal(canvas.width, 32);
+
+  globalThis.devicePixelRatio = 1.5;
+  for (const width of [64, 14.3, 15]) {
+    icon._frame[2] = width;
+    await draw();
+  }
+  icon._frame[2] = 16;
+  icon._slots = [1];
+  await draw();
+  icon._slots = [];
+  icon._ops = [["fillText", "a", 0, 0]];
+  await draw();
+  assert.equal(reads.length, 4, "large, fractional, animated and text drawings stay live");
+
+  icon._ops = [["fillRect", 0, 0, 8, 8]];
+  await draw();
+  player.stop();
+  reads[4].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 2, "a stopped player drops an unfinished picture");
+});
+
 test("a canvas that drew a cross-origin image is left out of shaders' pictures", () => {
   const { player } = fakePlayer();
   const image = (src, crossOrigin = null) => [src, { img: { src, currentSrc: src, crossOrigin }, ready: true, waiting: new Set() }];
@@ -5765,6 +6728,457 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
     globalThis.getComputedStyle = savedStyle;
   }
   assert.deepEqual(drawn, ["clean"]);
+});
+
+test("paintTree composites a tinted image through source-in without filling its CSS mask background", () => {
+  const { player } = fakePlayer();
+  const scratchOps = [];
+  const resizes = [];
+  let created = 0;
+  const scratchCx = {
+    globalAlpha: 1,
+    globalCompositeOperation: "source-over",
+    fillStyle: "",
+    imageSmoothingEnabled: true,
+    setTransform(...args) { scratchOps.push(["setTransform", ...args]); },
+    clearRect(...args) { scratchOps.push(["clearRect", ...args]); },
+    drawImage(target, ...args) {
+      scratchOps.push(["drawImage", target.name, this.globalCompositeOperation, this.imageSmoothingEnabled, ...args]);
+    },
+    fillRect(...args) {
+      scratchOps.push(["fillRect", this.globalCompositeOperation, this.fillStyle, ...args]);
+    },
+  };
+  let sw = 0, sh = 0;
+  const scratchCanvas = {
+    name: "scratch",
+    get width() { return sw; },
+    set width(v) { sw = v; resizes.push(["w", v]); },
+    get height() { return sh; },
+    set height(v) { sh = v; resizes.push(["h", v]); },
+    getContext: (kind) => (kind === "2d" ? scratchCx : null),
+  };
+
+  const makeImg = (name, props = {}) => ({
+    name,
+    tagName: "IMG",
+    src: "https://app.example/icon@2x.png",
+    currentSrc: "https://app.example/icon@2x.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 40,
+    naturalHeight: 20,
+    _density: 2,
+    children: [],
+    classList: { contains: (c) => c === "nsh-hidden" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 40 }),
+    ...props,
+  });
+
+  const img1 = makeImg("icon1");
+  const tinted1 = {
+    _kind: "image",
+    _tint: "rgb(255, 64, 32)",
+    _src: img1.src,
+    _fit: "none",
+    _position: "right 4px bottom 2px",
+    _pixelated: true,
+    _loaded: true,
+    _img: img1,
+    children: [img1],
+    classList: { contains: () => false },
+    contains: (n) => n === img1,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 40 }),
+  };
+  // An `<Image>` with `tintColor` but no `src` has no `_tintClass`: its own view background still paints.
+  const emptyImg = makeImg("empty", { src: "", currentSrc: "", complete: false, naturalWidth: 0, naturalHeight: 0 });
+  const emptyTinted = {
+    _kind: "image",
+    _tint: "rgb(255, 0, 0)",
+    _src: "",
+    _loaded: false,
+    _img: emptyImg,
+    children: [emptyImg],
+    classList: { contains: () => false },
+    contains: (n) => n === emptyImg,
+    getBoundingClientRect: () => ({ left: 80, top: 0, width: 20, height: 10 }),
+  };
+
+  const destOps = [];
+  let path = null;
+  let clipped = null;
+  const makeDestCx = (withTransform) => {
+    const cx = {
+      globalAlpha: 1,
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      ...(withTransform ? { getTransform: () => ({ a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 }) } : {}),
+      save() { destOps.push(["save"]); },
+      restore() { clipped = null; destOps.push(["restore"]); },
+      beginPath() { path = null; },
+      roundRect(x, y, w, h, radii) { path = [x, y, w, h, radii]; },
+      fill() { destOps.push(["fill", this.fillStyle, path]); },
+      clip() { clipped = path; destOps.push(["clip", path]); },
+      drawImage(target, ...args) {
+        destOps.push(["drawImage", target.name, this.globalAlpha, this.imageSmoothingEnabled, clipped, ...args]);
+      },
+    };
+    return cx;
+  };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.document = {
+    createElement: (tag) => {
+      assert.equal(tag, "canvas");
+      created += 1;
+      return scratchCanvas;
+    },
+  };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 2;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === tinted1 ? "0.5" : "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    // `_tintClass` sets `background-color: el._tint` on `tinted1` in the DOM.
+    backgroundColor: el === tinted1 ? tinted1._tint : el === emptyTinted ? "rgb(10, 20, 30)" : "transparent",
+    overflowX: "clip",
+    overflowY: "clip",
+    borderTopLeftRadius: el === tinted1 ? "12px" : "0px",
+    borderTopRightRadius: el === tinted1 ? "12px" : "0px",
+    borderBottomRightRadius: el === tinted1 ? "12px" : "0px",
+    borderBottomLeftRadius: el === tinted1 ? "12px" : "0px",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(makeDestCx(true), { children: [tinted1, emptyTinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 1);
+    assert.deepEqual(resizes, [["w", 100], ["h", 80]]);
+    // `tinted1` never fills its solid `_tintClass` background; `emptyTinted` (no `_src`) keeps its own view background.
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "fill"),
+      [["fill", "rgb(10, 20, 30)", [80, 0, 20, 10, [0, 0, 0, 0]]]],
+    );
+    // 40x20 @2x is 20x10 pt; in a 50x40 box at `right 4px bottom 2px`: x = 30 - 4 = 26, y = 30 - 2 = 28.
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon1", "source-over", false, 26, 28, 20, 10],
+      ["fillRect", "source-in", "rgb(255, 64, 32)", 0, 0, 50, 40],
+    ]);
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "drawImage"),
+      [["drawImage", "scratch", 0.5, false, [10, 20, 50, 40, [12, 12, 12, 12]], 0, 0, 100, 80, 10, 20, 50, 40]],
+    );
+
+    // A second paint with a smaller contain-fitted image and a mock `cx` without `getTransform`
+    // reuses and clears the scratch canvas in place at `devicePixelRatio`.
+    scratchOps.length = 0;
+    destOps.length = 0;
+    resizes.length = 0;
+    const img2 = makeImg("icon2", { _density: 1, naturalWidth: 40, naturalHeight: 20 });
+    const tinted2 = {
+      _kind: "image",
+      _tint: "rgba(0, 128, 255, 0.75)",
+      _src: img2.src,
+      _fit: "contain",
+      _position: "",
+      _pixelated: false,
+      _loaded: true,
+      _img: img2,
+      children: [img2],
+      classList: { contains: () => false },
+      contains: (n) => n === img2,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 30, height: 30 }),
+    };
+    player.paintTree(makeDestCx(false), { children: [tinted2] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 1, "reuses the scratch canvas");
+    assert.deepEqual(resizes, [], "cleared in place without reallocating");
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 1, 0, 0, 1, 0, 0],
+      ["clearRect", 0, 0, 100, 80],
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon2", "source-over", true, 0, 7.5, 30, 15],
+      ["fillRect", "source-in", "rgba(0, 128, 255, 0.75)", 0, 0, 30, 30],
+    ]);
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "drawImage"),
+      [["drawImage", "scratch", 1, true, [0, 0, 30, 30, [0, 0, 0, 0]], 0, 0, 60, 60, 0, 0, 30, 30]],
+    );
+
+    // `scale-down` matches `applyTint` (fits as `contain` even when larger than the natural size).
+    scratchOps.length = 0;
+    destOps.length = 0;
+    const img3 = makeImg("icon3", { _density: 1, naturalWidth: 48, naturalHeight: 24 });
+    const tinted3 = {
+      _kind: "image",
+      _tint: "rgb(10, 20, 30)",
+      _src: img3.src,
+      _fit: "scale-down",
+      _position: "",
+      _pixelated: false,
+      _loaded: true,
+      _img: img3,
+      children: [img3],
+      classList: { contains: () => false },
+      contains: (n) => n === img3,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 60, height: 50 }),
+    };
+    player.paintTree(makeDestCx(false), { children: [tinted3] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon3", "source-over", true, 0, 10, 60, 30],
+      ["fillRect", "source-in", "rgb(10, 20, 30)", 0, 0, 60, 50],
+    ]);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree uses a separate main-memory scratch canvas for tinted images in steady pictures", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeCanvas = (label) => {
+    const ops = [];
+    const cx = {
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      setTransform() {},
+      clearRect() {},
+      drawImage(target) { ops.push(["drawImage", target.name]); },
+      fillRect() {},
+      save() {},
+      restore() {},
+    };
+    return {
+      name: label,
+      width: 0,
+      height: 0,
+      ops,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+  };
+  const img = {
+    name: "icon",
+    tagName: "IMG",
+    src: "https://app.example/icon.png",
+    currentSrc: "https://app.example/icon.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 20,
+    naturalHeight: 20,
+    _density: 1,
+    children: [],
+    classList: { contains: (c) => c === "nsh-hidden" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+  };
+  const tinted = {
+    _kind: "image",
+    _tint: "rgb(255, 0, 0)",
+    _src: img.src,
+    _fit: "contain",
+    _position: "",
+    _loaded: true,
+    _img: img,
+    children: [img],
+    classList: { contains: () => false },
+    contains: (n) => n === img,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+  };
+  const makeDest = (steady) => {
+    const draws = [];
+    return {
+      draws,
+      cx: {
+        canvas: { _steady: steady },
+        globalAlpha: 1,
+        fillStyle: "",
+        save() {},
+        restore() {},
+        beginPath() {},
+        roundRect() {},
+        clip() {},
+        fill() {},
+        drawImage(target) { draws.push(target); },
+      },
+    };
+  };
+  const saved = [
+    globalThis.getComputedStyle,
+    globalThis.document,
+    globalThis.OffscreenCanvas,
+    globalThis.location,
+    globalThis.devicePixelRatio,
+  ];
+  globalThis.OffscreenCanvas = undefined;
+  globalThis.document = {
+    createElement: () => {
+      const c = makeCanvas(`c${created.length}`);
+      created.push(c);
+      return c;
+    },
+  };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    backgroundColor: el === tinted ? tinted._tint : "transparent",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const gpuDest = makeDest(false);
+    player.paintTree(gpuDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    const steadyDest = makeDest(true);
+    player.paintTree(steadyDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    player.paintTree(steadyDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+
+    assert.equal(created.length, 2);
+    assert.equal(gpuDest.draws[0], player._tintCanvas);
+    assert.equal(steadyDest.draws[0], player._steadyTintCanvas);
+    assert.equal(steadyDest.draws[1], player._steadyTintCanvas, "reuses the steady scratch canvas");
+    assert.notEqual(player._tintCanvas, player._steadyTintCanvas);
+    assert.equal(player._steadyTintCanvas._steady, true);
+    assert.deepEqual(player._steadyTintCanvas.options, { willReadFrequently: true });
+    assert.equal(player._tintCanvas.options, undefined);
+  } finally {
+    [
+      globalThis.getComputedStyle,
+      globalThis.document,
+      globalThis.OffscreenCanvas,
+      globalThis.location,
+      globalThis.devicePixelRatio,
+    ] = saved;
+  }
+});
+
+test("unloaded and cross-origin tinted images neither paint a solid tint block nor taint the picture", () => {
+  const { player } = fakePlayer();
+  const scratchDraws = [];
+  const scratchCanvas = {
+    name: "scratch",
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      setTransform() {},
+      clearRect() {},
+      drawImage(img) { scratchDraws.push(img.name); },
+      fillRect() {},
+    }),
+  };
+  const makeTinted = (name, src, { loaded, complete, naturalWidth, crossOrigin = null, ph = null }) => {
+    const img = {
+      name,
+      tagName: "IMG",
+      src,
+      currentSrc: src,
+      crossOrigin,
+      complete,
+      naturalWidth,
+      naturalHeight: naturalWidth,
+      children: [],
+      classList: { contains: (c) => c === "nsh-hidden" },
+      contains: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+    };
+    return {
+      _kind: "image",
+      _tint: "rgb(255, 0, 128)",
+      _src: src,
+      _fit: "cover",
+      _position: "",
+      _loaded: loaded,
+      _img: img,
+      _ph: ph,
+      children: ph ? [ph, img] : [img],
+      classList: { contains: () => false },
+      contains: (n) => n === img || n === ph,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+    };
+  };
+  const placeholder = {
+    name: "placeholder",
+    tagName: "IMG",
+    src: "https://app.example/ph.png",
+    currentSrc: "https://app.example/ph.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 24,
+    naturalHeight: 24,
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+  };
+
+  const pending = makeTinted("pending", "https://app.example/pending.png", {
+    loaded: false,
+    complete: false,
+    naturalWidth: 0,
+    ph: placeholder,
+  });
+  const broken = makeTinted("broken", "https://app.example/broken.png", {
+    loaded: false,
+    complete: true,
+    naturalWidth: 0,
+  });
+  const foreign = makeTinted("foreign", "https://cdn.example/foreign.png", {
+    loaded: true,
+    complete: true,
+    naturalWidth: 24,
+  });
+  const cors = makeTinted("cors", "https://cdn.example/cors.png", {
+    loaded: true,
+    complete: true,
+    naturalWidth: 24,
+    crossOrigin: "anonymous",
+  });
+
+  const fills = [];
+  const destDraws = [];
+  const cx = {
+    globalAlpha: 1,
+    fillStyle: "",
+    save() {},
+    restore() {},
+    beginPath() {},
+    roundRect() {},
+    clip() {},
+    fill() { fills.push(this.fillStyle); },
+    drawImage(target) { destDraws.push(target.name); },
+  };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.document = { createElement: () => scratchCanvas };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    backgroundColor: el._tint ?? "transparent",
+    objectFit: "cover",
+    objectPosition: "50% 50%",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(cx, { children: [pending, broken, foreign, cors] }, { left: 0, top: 0 }, 1, null, null, 0);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+  assert.deepEqual(fills, [], "no solid tint background is filled");
+  assert.deepEqual(scratchDraws, ["cors"], "only the loaded CORS-allowed tinted image touches the scratch canvas");
+  assert.deepEqual(destDraws, ["placeholder", "scratch"], "the pending image's placeholder still paints, followed by the CORS tinted image");
 });
 
 test("one painting stops at several views and gives each what painting up to it gives", () => {
@@ -5865,6 +7279,8 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   player.paintHost = () => {
     paints += 1;
   };
+  player.watchPaint = () => {};
+  player.turned = () => false;
   const savedRatio = globalThis.devicePixelRatio;
   globalThis.devicePixelRatio = 1;
   try {
@@ -5876,6 +7292,577 @@ test("a backdrop that meets another shader drawing this frame paints its own", (
   assert.deepEqual(own, [true, true, false, false, true]);
   assert.equal(paints, 1);
   assert.deepEqual([shared.width, shared.height], [88, 40]);
+});
+
+test("scaleFilter scales blur and drop-shadow pixel lengths without altering other filters", () => {
+  assert.equal(scaleFilter("blur(4px)", 2), "blur(8px)");
+  assert.equal(scaleFilter("blur(2.5px)", 2), "blur(5px)");
+  assert.equal(scaleFilter("blur(4px)", 1), "blur(4px)");
+  assert.equal(scaleFilter("blur(4px)", 2, 4.5), "blur(12px)");
+  assert.equal(
+    scaleFilter("drop-shadow(rgba(0, 0, 0, 0.5) 4px 6px 8px)", 2),
+    "drop-shadow(rgba(0, 0, 0, 0.5) 8px 12px 16px)",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(-4px 6px 8px rgba(0, 0, 0, 0.5))", 2, 8),
+    "drop-shadow(-8px 48px 32px rgba(0, 0, 0, 0.5))",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(0 4px 6px rgb(255, 0, 0))", 2, 8),
+    "drop-shadow(0 32px 24px rgb(255, 0, 0))",
+  );
+  assert.equal(
+    scaleFilter("drop-shadow(rgb(255, 0, 0) 2px 3px)", 2, 4),
+    "drop-shadow(rgb(255, 0, 0) 4px 12px)",
+  );
+  assert.equal(
+    scaleFilter("brightness(0.7) saturate(1.5) blur(3px) drop-shadow(rgba(0, 0, 0, 0.25) 1px 2px 4px)", 1.5),
+    "brightness(0.7) saturate(1.5) blur(4.5px) drop-shadow(rgba(0, 0, 0, 0.25) 1.5px 3px 6px)",
+  );
+  const unchanged = "brightness(0.5) contrast(1.2) saturate(200%) grayscale(0.5) sepia(0.3) invert(1) opacity(0.8) hue-rotate(90deg)";
+  assert.equal(scaleFilter(unchanged, 2), unchanged);
+  assert.equal(scaleFilter("blur(2px)blur(1.5px)", 2), "blur(4px)blur(3px)");
+});
+
+test("paintStyle caches filter and invalidates it on mutation or animation", () => {
+  const { player } = fakePlayer();
+  const el = { classList: { contains: () => false } };
+  let filter = "none";
+  let reads = 0;
+  const saved = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => {
+    reads += 1;
+    return {
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      borderTopWidth: "0px",
+      filter,
+    };
+  };
+  player.paintGen = 0;
+  player.paintReset = 0;
+  try {
+    assert.equal(player.paintStyle(el, 0).filter, null);
+    assert.equal(reads, 1);
+
+    filter = "brightness(0.5) blur(4px)";
+    assert.equal(player.paintStyle(el, 0).filter, null, "cached until touched");
+    assert.equal(reads, 1);
+
+    player.touchAll([{ type: "attributes", target: el }]);
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.5) blur(4px)");
+    assert.equal(reads, 2);
+
+    // Cached again after the mutation is absorbed.
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.5) blur(4px)");
+    assert.equal(reads, 2);
+
+    // An animating element never reads or writes the cache.
+    player.moving = new Map([[el, false]]);
+    filter = "brightness(0.75)";
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.75)");
+    filter = "brightness(0.9)";
+    assert.equal(player.paintStyle(el, player.stampOf(el, 0)).filter, "brightness(0.9)");
+    assert.equal(reads, 4);
+  } finally {
+    globalThis.getComputedStyle = saved;
+  }
+});
+
+test("paintTree pools filter scratch canvases by depth and steady mode and propagates _letters", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMockCanvas = (label, initialTransform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) => {
+    const draws = [];
+    const clears = [];
+    const stack = [];
+    let transform = { ...initialTransform };
+    const canvas = {
+      name: label,
+      width: 0,
+      height: 0,
+      draws,
+      clears,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+    const cxProto = {
+      save() {
+        stack.push({ transform: { ...transform }, globalAlpha: this.globalAlpha, filter: this.filter });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.filter = s.filter;
+      },
+    };
+    const cx = Object.assign(Object.create(cxProto), {
+      canvas,
+      globalAlpha: 1,
+      filter: "none",
+      fillStyle: "",
+      direction: "inherit",
+      lang: "inherit",
+      getTransform() {
+        return { ...transform };
+      },
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      clearRect(x, y, w, h) {
+        clears.push([x, y, w, h]);
+      },
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      fill() {},
+      clip() {},
+      measureText: () => ({ fontBoundingBoxAscent: 10 }),
+      fillText() {},
+      drawImage(target, ...args) {
+        draws.push({ target, filter: this.filter, globalAlpha: this.globalAlpha, args });
+      },
+    });
+    return { canvas, cx };
+  };
+
+  const run = {
+    name: "run",
+    textContent: "Hi",
+    style: { wordSpacing: "" },
+    children: [],
+    classList: { contains: (c) => c === "nsh-run" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 4, top: 4, width: 20, height: 12 }),
+  };
+  const after = {
+    name: "after",
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 40, top: 4, width: 20, height: 12 }),
+  };
+  const inner = {
+    name: "inner",
+    children: [run],
+    classList: { contains: () => false },
+    contains: (el) => el === run,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 40, height: 20 }),
+  };
+  const outer = {
+    name: "outer",
+    children: [inner, after],
+    classList: { contains: () => false },
+    contains: (el) => el === inner || el === run || el === after,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 80, height: 40 }),
+  };
+  const host = { children: [outer] };
+
+  const saved = [
+    globalThis.getComputedStyle,
+    globalThis.document,
+    globalThis.OffscreenCanvas,
+    globalThis.devicePixelRatio,
+  ];
+  globalThis.OffscreenCanvas = undefined;
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: (tag) => {
+      assert.equal(tag, "canvas");
+      const mock = makeMockCanvas(`scratch${created.length}`);
+      created.push(mock.canvas);
+      return mock.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === outer ? "0.5" : "1",
+    visibility: "visible",
+    backgroundColor: el === outer ? "rgb(255, 0, 0)" : el === inner ? "rgb(0, 255, 0)" : "transparent",
+    borderTopWidth: "0px",
+    font: "12px Arial",
+    color: "rgb(0, 0, 0)",
+    filter: el === outer ? "blur(4px)" : el === inner ? "invert(1)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const gpuDest = makeMockCanvas("gpuDest", { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    gpuDest.canvas.width = 200;
+    gpuDest.canvas.height = 100;
+    gpuDest.canvas._steady = false;
+    gpuDest.canvas._letters = false;
+
+    player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 2, "nested filters allocate one scratch canvas per depth");
+    assert.equal(player._filterCanvases.length, 2);
+    assert.notEqual(player._filterCanvases[0], player._filterCanvases[1]);
+    // Both outer (80x40 @ 2x + blur(8px) halo, including 1px AA margin) and inner (40x20 @ 2x) are bounded.
+    assert.ok(player._filterCanvases[0]._part.width < 200, "outer width bounded");
+    assert.ok(player._filterCanvases[0]._part.height <= 101, "outer height bounded");
+    assert.ok(player._filterCanvases[1]._part.width < 120, "inner width bounded");
+    assert.ok(player._filterCanvases[1]._part.height < 80, "inner height bounded");
+    assert.equal(player._filterCanvases[0].options, undefined);
+    assert.equal(player._filterCanvases[0].draws.length, 1);
+    assert.equal(player._filterCanvases[0].draws[0].target, player._filterCanvases[1]);
+    assert.equal(player._filterCanvases[0].draws[0].filter, "invert(1)");
+    assert.equal(player._filterCanvases[0].draws[0].globalAlpha, 1);
+    assert.equal(gpuDest.canvas.draws.length, 1);
+    assert.equal(gpuDest.canvas.draws[0].target, player._filterCanvases[0]);
+    assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)", "blur scales by the 2x CTM");
+    assert.equal(gpuDest.canvas.draws[0].globalAlpha, 0.5);
+    assert.deepEqual(gpuDest.canvas.draws[0].args, [
+      0,
+      0,
+      player._filterCanvases[0]._part.width,
+      player._filterCanvases[0]._part.height,
+      -1,
+      -1,
+      player._filterCanvases[0]._part.width,
+      player._filterCanvases[0]._part.height,
+    ]);
+    assert.equal(gpuDest.canvas._letters, true, "propagates _letters from nested filtered text");
+    assert.equal(player._filterDepth, 0);
+
+    // Reuses the pooled canvases on a second paint without reallocating.
+    gpuDest.canvas.draws.length = 0;
+    player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 2);
+
+    // A `stop` hit inside a filtered subtree still composites the scratch canvas once.
+    gpuDest.canvas.draws.length = 0;
+    assert.equal(player.paintTree(gpuDest.cx, host, { left: 0, top: 0 }, 1, after, null, 0), true);
+    assert.equal(gpuDest.canvas.draws.length, 1);
+    assert.equal(gpuDest.canvas.draws[0].filter, "blur(8px)");
+
+    // Steady pictures use a separate main-memory scratch pool (`letterCanvas`).
+    const steadyDest = makeMockCanvas("steadyDest", { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    steadyDest.canvas.width = 200;
+    steadyDest.canvas.height = 100;
+    steadyDest.canvas._steady = true;
+    steadyDest.canvas._letters = false;
+    player.paintTree(steadyDest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created.length, 4);
+    assert.equal(player._steadyFilterCanvases.length, 2);
+    assert.notEqual(player._steadyFilterCanvases[0], player._filterCanvases[0]);
+    assert.equal(player._steadyFilterCanvases[0]._steady, true);
+    assert.equal(player._steadyFilterCanvases[1]._steady, true);
+    assert.deepEqual(player._steadyFilterCanvases[0].options, { willReadFrequently: true });
+    assert.deepEqual(player._steadyFilterCanvases[1].options, { willReadFrequently: true });
+    assert.equal(player._steadyFilterCanvases[0].getContext("2d").direction, "ltr");
+    assert.equal(player._steadyFilterCanvases[0].getContext("2d").lang, "");
+    assert.equal(steadyDest.canvas.draws[0].target, player._steadyFilterCanvases[0]);
+    assert.equal(steadyDest.canvas._letters, true);
+
+    // Falls back without throwing when `cx` has no backing canvas.
+    const bareCx = new Proxy({}, {
+      get: (_, prop) => (prop === "canvas" ? undefined : prop === "measureText" ? () => ({ fontBoundingBoxAscent: 10 }) : () => {}),
+    });
+    assert.equal(player.paintTree(bareCx, host, { left: 0, top: 0 }, 1, null, null, 0), false);
+  } finally {
+    [
+      globalThis.getComputedStyle,
+      globalThis.document,
+      globalThis.OffscreenCanvas,
+      globalThis.devicePixelRatio,
+    ] = saved;
+  }
+});
+
+test("shareBackdrops excludes backdrop readers inside a filtered ancestor", () => {
+  const { player } = fakePlayer();
+  player.root = { parentElement: null, classList: { contains: () => false } };
+  const plainParent = { parentElement: player.root, classList: { contains: () => false } };
+  const filteredParent = { parentElement: player.root, classList: { contains: () => false } };
+  const reader = (parentElement, left, top, width, height) => ({
+    parentElement,
+    isConnected: true,
+    _shaderVisible: true,
+    _frame: [left, top, width, height],
+    _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }),
+  });
+  const plain1 = reader(plainParent, 0, 0, 40, 40);
+  const plain2 = reader(plainParent, 50, 0, 40, 40);
+  const inFilter1 = reader(filteredParent, 0, 100, 40, 40);
+  const inFilter2 = reader(filteredParent, 50, 100, 40, 40);
+  player.shaderViews = new Set([plain1, plain2, inFilter1, inFilter2]);
+  player.shaderDraws = () => true;
+  player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+  player._sharedBackdrop = { width: 0, height: 0, getContext: () => ({ filter: "none", setTransform() {}, clearRect() {} }) };
+  let paints = 0;
+  player.paintHost = () => {
+    paints += 1;
+  };
+  player.watchPaint = () => {};
+  player.turned = () => false;
+  player.paintGen = player.paintReset = 0;
+  let plainFilter = "none";
+  const saved = [globalThis.getComputedStyle, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    filter: el === filteredParent ? "brightness(0.5)" : el === plainParent ? plainFilter : "none",
+  });
+  try {
+    assert.equal(player.filteredAbove(plain1), false);
+    assert.equal(player.filteredAbove(inFilter1), true);
+    player.shareBackdrops();
+    assert.deepEqual(
+      [plain1, plain2, inFilter1, inFilter2].map((el) => Boolean(el._shader.stale & 2)),
+      [false, false, true, true],
+    );
+    assert.equal(paints, 1);
+
+    // Invalidates cached ancestor styles when mutated.
+    plainFilter = "blur(2px)";
+    player.touchAll([{ type: "attributes", target: plainParent }]);
+    assert.equal(player.filteredAbove(plain1), true);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree and shareBackdrops skip filter scratch paths when the 2D context lacks filter", () => {
+  const { player } = fakePlayer();
+  let created = 0;
+  const fills = [];
+  const makeNoFilterCx = () => ({
+    canvas: { width: 200, height: 200, _steady: false, _letters: false },
+    globalAlpha: 1,
+    fillStyle: "",
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+    setTransform() {},
+    clearRect() {},
+    beginPath() {},
+    rect() {},
+    roundRect() {},
+    fill() {
+      fills.push(this.fillStyle);
+    },
+    clip() {},
+    save() {},
+    restore() {},
+    drawImage() {
+      assert.fail("must not composite a scratch canvas when cx lacks filter");
+    },
+  });
+  const child = {
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 20, top: 20, width: 60, height: 60 }),
+  };
+  const host = { children: [child] };
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      created += 1;
+      return { width: 0, height: 0, getContext: makeNoFilterCx };
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: el === child ? "rgb(200, 0, 0)" : "transparent",
+    borderTopWidth: "0px",
+    filter: el === child ? "brightness(0.5) blur(4px)" : "none",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeNoFilterCx();
+    assert.equal("filter" in dest, false);
+    player.paintTree(dest, host, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 0, "allocates no scratch canvas");
+    assert.equal(player._filterCanvases, undefined);
+    assert.deepEqual(fills, ["rgb(200, 0, 0)"], "paints directly onto cx");
+
+    // shareBackdrops also shares readers under a filtered ancestor when cx lacks filter.
+    player.root = { parentElement: null, classList: { contains: () => false } };
+    const filteredParent = { parentElement: player.root, classList: { contains: () => false } };
+    const mkReader = (left) => ({
+      parentElement: filteredParent,
+      isConnected: true,
+      _shaderVisible: true,
+      _frame: [left, 0, 40, 40],
+      _shader: { layer: { role: 0, overflow: 0 }, stale: 2, dirty: false, pictures: [] },
+      classList: { contains: () => false },
+      getBoundingClientRect: () => ({ left, top: 0, width: 40, height: 40, right: left + 40, bottom: 40 }),
+    });
+    const r1 = mkReader(0);
+    const r2 = mkReader(50);
+    player.shaderViews = new Set([r1, r2]);
+    player.shaderDraws = () => true;
+    player.pictureCanvas = () => ({ cx: { setTransform() {}, drawImage() {} } });
+    player._sharedBackdrop = { width: 0, height: 0, getContext: makeNoFilterCx };
+    let paints = 0;
+    player.paintHost = () => { paints += 1; };
+    player.watchPaint = () => {};
+    player.turned = () => false;
+    globalThis.getComputedStyle = (el) => ({
+      display: "block",
+      opacity: "1",
+      visibility: "visible",
+      backgroundColor: "transparent",
+      borderTopWidth: "0px",
+      filter: el === filteredParent ? "brightness(0.5)" : "none",
+    });
+    player.shareBackdrops();
+    assert.equal(paints, 1);
+    assert.equal(Boolean(r1._shader.stale & 2), false);
+    assert.equal(Boolean(r2._shader.stale & 2), false);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree bounds filter scratch clears and copies to the painted region and skips empty/offscreen views", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeMock = () => {
+    const draws = [];
+    const clears = [];
+    const stack = [];
+    let transform = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    const canvas = {
+      width: 0,
+      height: 0,
+      draws,
+      clears,
+      getContext: (kind) => (kind === "2d" ? cx : null),
+    };
+    const cx = {
+      canvas,
+      globalAlpha: 1,
+      filter: "none",
+      fillStyle: "",
+      getTransform: () => ({ ...transform }),
+      setTransform(a, b, c, d, e, f) {
+        transform = { a, b, c, d, e, f };
+      },
+      clearRect(x, y, w, h) {
+        clears.push([x, y, w, h]);
+      },
+      beginPath() {},
+      rect() {},
+      roundRect() {},
+      fill() {},
+      clip() {},
+      save() {
+        stack.push({ transform: { ...transform }, globalAlpha: this.globalAlpha, filter: this.filter });
+      },
+      restore() {
+        const s = stack.pop();
+        if (!s) return;
+        transform = s.transform;
+        this.globalAlpha = s.globalAlpha;
+        this.filter = s.filter;
+      },
+      drawImage(target, ...args) {
+        draws.push({ target, filter: this.filter, args });
+      },
+    };
+    return { canvas, cx };
+  };
+  const rect = (left, top, width, height) => ({ left, top, width, height });
+  const node = (r, children = []) => ({
+    children,
+    classList: { contains: () => false },
+    contains: (target) => children.some((c) => c === target || c.contains(target)),
+    getBoundingClientRect: () => r,
+  });
+
+  const small = node(rect(100, 100, 60, 60));
+  const overflowChild = node(rect(360, 300, 50, 20));
+  const overflowGroup = node(rect(300, 300, 40, 40), [overflowChild]);
+  const clippedChild = node(rect(560, 300, 120, 20));
+  const clippedGroup = node(rect(500, 300, 40, 40), [clippedChild]);
+  const wrapperChild = node(rect(120, 520, 24, 24));
+  const transparentWrapper = node(rect(0, 500, 600, 200), [wrapperChild]);
+  const emptyTransparent = node(rect(0, 0, 800, 800));
+  const offscreen = node(rect(950, 100, 40, 40));
+  const host = node(rect(0, 0, 800, 800), [small, overflowGroup, clippedGroup, transparentWrapper, emptyTransparent, offscreen]);
+
+  const styles = new Map([
+    [small, { backgroundColor: "rgb(255, 0, 0)", filter: "drop-shadow(rgba(0, 0, 0, 0.5) 12px 6px 2px)" }],
+    [overflowGroup, { backgroundColor: "rgb(0, 255, 0)", overflowX: "visible", overflowY: "visible", filter: "blur(4px)" }],
+    [overflowChild, { backgroundColor: "rgb(0, 0, 255)" }],
+    [clippedGroup, { backgroundColor: "rgb(0, 255, 0)", overflowX: "hidden", overflowY: "hidden", filter: "brightness(0.5)" }],
+    [clippedChild, { backgroundColor: "rgb(0, 0, 255)" }],
+    [transparentWrapper, { backgroundColor: "transparent", filter: "brightness(0.5)" }],
+    [wrapperChild, { backgroundColor: "rgb(255, 0, 0)" }],
+    [emptyTransparent, { backgroundColor: "transparent", filter: "blur(4px)" }],
+    [offscreen, { backgroundColor: "rgb(255, 0, 0)", filter: "blur(4px)" }],
+  ]);
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio];
+  globalThis.devicePixelRatio = 1;
+  globalThis.document = {
+    createElement: () => {
+      const m = makeMock();
+      created.push(m.canvas);
+      return m.canvas;
+    },
+  };
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: "visible",
+    backgroundColor: "transparent",
+    borderTopWidth: "0px",
+    overflowX: "visible",
+    overflowY: "visible",
+    filter: "none",
+    ...styles.get(el),
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const dest = makeMock();
+    dest.canvas.width = 800;
+    dest.canvas.height = 800;
+    player.paintTree(dest.cx, host, { left: 0, top: 0 }, 1, null, null, 0);
+
+    // Only the 4 visible painted filtered views produce draws; emptyTransparent and offscreen are skipped.
+    assert.equal(created.length, 1, "reuses one pooled scratch canvas");
+    assert.equal(dest.canvas.draws.length, 4);
+
+    // 1. small (60x60 at 100,100) + drop-shadow(rgba(...) 12px 6px 2px) => r = ceil(7)+2 = 9
+    //    dx0 = 99-0 = 99, dy0 = 99-3 = 96, dx1 = 161+21 = 182, dy1 = 161+15 = 176 -> 83x80
+    const d0 = dest.canvas.draws[0].args;
+    assert.deepEqual(d0, [0, 0, 83, 80, 99, 96, 83, 80]);
+
+    // 2. overflowGroup (40x40 at 300,300) + overflowChild (360..410, 300..320) + blur(4px) => r = 16
+    //    bounds = 299..411 x 299..341 -> 283..427 x 283..357 -> 144x74
+    const d1 = dest.canvas.draws[1].args;
+    assert.deepEqual(d1, [0, 0, 144, 74, 283, 283, 144, 74]);
+
+    // 3. clippedGroup (40x40 at 500,300), overflow hidden, brightness(0.5) => 42x42 (child ignored)
+    const d2 = dest.canvas.draws[2].args;
+    assert.deepEqual(d2, [0, 0, 42, 42, 499, 299, 42, 42]);
+
+    // 4. transparentWrapper (0..600) wrapping wrapperChild (24x24 at 120,520) => 26x26
+    const d3 = dest.canvas.draws[3].args;
+    assert.deepEqual(d3, [0, 0, 26, 26, 119, 519, 26, 26]);
+
+    // Bounded clearRect (never clears the full 800x800 destination size).
+    for (const [, , cw, ch] of created[0].clears) {
+      assert.ok(cw < 200 && ch < 120, `expected bounded clear, got ${cw}x${ch}`);
+    }
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.devicePixelRatio] = saved;
+  }
 });
 
 test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
@@ -7125,6 +9112,107 @@ test("a reload whose app shows only its root keeps the entry as its first", (t) 
   assert.equal(tab.at, 2);
 });
 
+test("a reload whose app shows its root first keeps the number of entries", (t) => {
+  const { tab, load, show, land, urls } = reloadingTab(t);
+  load();
+  show(0, "/");
+  show(1, "/a");
+  show(2, "/b");
+  for (let reload = 0; reload < 2; reload++) {
+    // The app writes its root's address, then pushes the pages one by one.
+    load();
+    show(0, "/");
+    assert.deepEqual(tab.steps, [-2]);
+    // Pages that come before the step back lands wait for it.
+    show(1, "/a");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    land();
+    show(1, "/a");
+    show(2, "/b");
+    assert.deepEqual(urls(), ["/", "/a", "/b"]);
+    assert.deepEqual(tab.entries.map((e) => e.state.nsh), [0, 1, 2]);
+    assert.equal(tab.at, 2);
+  }
+});
+
+test("a reload that shows fewer pages goes back to the entry as deep as they are", (t) => {
+  const { tab, app, load, show, traverse, land, urls } = reloadingTab(t);
+  // Two dialogs over the root, all at one address; one opens again.
+  load();
+  show(1);
+  show(2);
+  load();
+  show(1);
+  assert.deepEqual(tab.steps, [-1]);
+  land();
+  assert.equal(tab.at, 1);
+  assert.equal(history.state.nsh, 1);
+  assert.equal(tab.entries.length, 3);
+  // The first back closes the dialog.
+  traverse(0);
+  assert.equal(app.depth, 0);
+  // A page shown without the one that was under it keeps its address.
+  show(1, "/a");
+  show(2, "/a/b");
+  const player = load();
+  show(1);
+  land();
+  player.syncHistory();
+  assert.equal(tab.at, 1);
+  assert.deepEqual(urls(), ["/", "/a/b", "/a/b"]);
+});
+
+test("pages that come after the root of a reload take its entries when they belong over that root", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  globalThis.navigation = {
+    addEventListener() {},
+    get currentEntry() { return { index: tab.at }; },
+    entries: () => tab.entries.map((e, index) => ({ index, url: e.url, sameDocument: true })),
+  };
+  load();
+  show(1, "/a");
+  // Pages with their address, after a root that set none.
+  load();
+  show(0);
+  show(1, "/a");
+  assert.deepEqual(urls(), ["/", "/a"]);
+  // A wide layout shows `/a` beside its root, and a dialog opens over them:
+  // closed, it leaves the address of `/a`, not the one under it.
+  load();
+  show(0, "/a");
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // A dialog over a root of the address shown takes its entry again.
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a"]);
+  // Without the Navigation API the address under it is not known.
+  globalThis.navigation = undefined;
+  load();
+  show(0);
+  show(1);
+  assert.deepEqual(urls(), ["/", "/a", "/a", "/a"]);
+});
+
+test("an address pushed, or a page a press opens, over the root of a reload goes after the entry", (t) => {
+  const { tab, load, show, urls } = reloadingTab(t);
+  load();
+  show(1, "/a");
+  const player = load();
+  show(0);
+  player.pageUrlPush = true;
+  show(0, "/tab");
+  assert.deepEqual(tab.steps, []);
+  assert.deepEqual(urls(), ["/", "/a", "/tab"]);
+  // A screen reader's press is a click alone.
+  load();
+  show(0);
+  window.dispatchEvent(new Event("click"));
+  show(1, "/c");
+  assert.deepEqual(urls(), ["/", "/a", "/tab", "/c"]);
+});
+
 test("a forward the app shows goes on from the entry the browser is at", () => {
   const calls = [];
   const saved = { history: globalThis.history, location: globalThis.location };
@@ -7397,6 +9485,95 @@ test("a back that pops a page the app gives an address to is the stack's alone, 
   assert.deepEqual(calls, []);
   t.mock.timers.tick(1);
   assert.deepEqual(calls.splice(0), [["event", "onUrlScheme", { url: "https://a.test/inbox?tab=b", page: true, change: "back" }]]);
+});
+
+test("a back a page refuses gives its entry back at once, with its address, and moves nothing", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  // A page of `popOnBack={false}`, with one it covers.
+  let answer = () => {};
+  const asked = [];
+  const screen = { _id: 7, _screen: { preventBack: true }, _events: new Set(["onBackRequest"]) };
+  player.event = (id, name, payload) => {
+    if (name !== "onBackRequest") return calls.push(["event", name, payload]);
+    asked.push(id);
+    answer();
+  };
+  player.back = () => (player.goBack(screen), true);
+  const top = () => [at(), entries()[at()].url, entries()[at()].state.nsh];
+  calls.length = 0;
+  // Whatever the app's turn schedules comes after the entry.
+  const soon = player.syncHistorySoon;
+  player.syncHistorySoon = () => {};
+  user(-1);
+  assert.deepEqual(asked.splice(0), [7]);
+  assert.deepEqual(top(), [1, "https://a.test/inbox?message=a", 1]);
+  t.mock.timers.tick(2000);
+  assert.equal(calls.filter(([kind]) => kind === "event").length, 0, "the app's address did not move");
+  player.syncHistorySoon = soon;
+  // The user agrees later: the app's own pop goes back over it.
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(top(), [0, "https://a.test/inbox", 0]);
+  t.mock.timers.tick(2000);
+  assert.ok(calls.every(([, , payload]) => !payload?.change));
+
+  // An address the app sets as it refuses is the entry's.
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  answer = () => player.setPageUrl("https://a.test/inbox?message=a&asked");
+  user(-1);
+  assert.deepEqual(top(), [1, "https://a.test/inbox?message=a&asked", 1]);
+  // Back over two pages asks the top one once.
+  app.depth = 2;
+  player.syncHistory();
+  asked.length = 0;
+  answer = () => {};
+  user(-2);
+  assert.deepEqual(asked.splice(0), [7]);
+  assert.equal(top()[2], 2);
+  // An app that pops the page as it is asked went back.
+  calls.length = 0;
+  answer = () => app.depth--;
+  user(-1);
+  assert.equal(top()[2], 1);
+  assert.ok(!calls.some(([kind]) => kind === "push"));
+});
+
+test("a page that opens a dialog as it refuses a back keeps its address under the dialog's entry", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  const screen = { _id: 7, _screen: { preventBack: true }, _events: new Set() };
+  // "Discard your changes?", opened in `onBackPress`.
+  player.back = () => (player.goBack(screen), (app.depth = 2), true);
+  calls.length = 0;
+  user(-1);
+  assert.deepEqual(entries().map((e) => [e.url, e.state.nsh]), [
+    ["https://a.test/inbox", 0],
+    ["https://a.test/inbox?message=a", 1],
+    ["https://a.test/inbox?message=a", 2],
+  ]);
+  // The user keeps editing: the dialog goes.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual([at(), location.href], [1, "https://a.test/inbox?message=a"]);
+  t.mock.timers.tick(2000);
+  assert.ok(calls.every(([, , payload]) => !payload?.change));
+});
+
+test("a back a dialog only hears gives its entry back with its address", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?dialog");
+  const modal = { _id: 9, _modal: { closeOnEscape: false } };
+  player.back = () => (player.requestClose(modal), true);
+  calls.length = 0;
+  user(-1);
+  assert.equal(entries()[at()].url, "https://a.test/inbox?dialog");
+  t.mock.timers.tick(2000);
+  assert.deepEqual(calls.filter(([kind]) => kind === "event"), [["event", "onRequestClose", { reason: "cancel" }]]);
 });
 
 test("a forward to a page the stack no longer has is still a link (open), not a change", (t) => {
@@ -8344,6 +10521,258 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   // A text without copy texts copies its runs.
   el._copyTexts = null;
   assert.equal(player.selectedText(root, reaching(0, 2)), "Area is  here,\n next");
+});
+
+test("a copy keeps an attachment-only text's copy text alone and between paragraphs", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeText = (top, copyTexts = null) => ({
+    _copyTexts: copyTexts,
+    getBoundingClientRect: () => ({ top, bottom: top + 20 }),
+    style: {},
+    classList: { contains: () => false },
+  });
+  const p1 = makeText(0);
+  const formula = makeText(30, [[0, "$$\nx^2 + 1\n$$", 0, 0]]);
+  const p2 = makeText(60);
+  const r1 = { _run: 0, _start: 0, textContent: "First.", parentNode: p1, contains: (n) => n === r1, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: formula, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const r2 = { _run: 0, _start: 0, textContent: "Second.", parentNode: p2, contains: (n) => n === r2, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const runs = [r1, rm, r2];
+  const area = {
+    contains: (n) => n === area || runs.includes(n) || [p1, formula, p2].includes(n),
+    querySelectorAll: () => runs,
+    childNodes: [p1, formula, p2],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 100 }),
+    offsetWidth: 300,
+    offsetHeight: 100,
+  };
+  p1.parentNode = area;
+  formula.parentNode = area;
+  p2.parentNode = area;
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+  const order = [p1, r1, formula, rm, p2, r2];
+  const pos = (n, o) => (n === area ? (o === 0 ? -1 : Infinity) : order.indexOf(n) * 1000 + o);
+  class Range {
+    setStart(n, o) { [this.startContainer, this.startOffset] = [n, o]; }
+    setEnd(n, o) { [this.endContainer, this.endOffset] = [n, o]; }
+    intersectsNode(n) {
+      const i = order.indexOf(n) * 1000;
+      const len = n.textContent?.length ?? 0;
+      return i <= pos(this.endContainer, this.endOffset) && i + len >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document = { createRange: () => new Range() };
+  const rangeOf = (sc, so, ec, eo) => {
+    const r = new Range();
+    r.setStart(sc, so);
+    r.setEnd(ec, eo);
+    return r;
+  };
+  // Formula block selected alone.
+  const alone = rangeOf(formula, 0, formula, 0);
+  assert.equal(player.selectedText(area, alone), "$$\nx^2 + 1\n$$");
+  // Formula block between two paragraphs (blank lines preserved).
+  const across = rangeOf(r1, 0, r2, 7);
+  assert.equal(player.selectedText(area, across), "First.\n\n$$\nx^2 + 1\n$$\n\nSecond.");
+  // `selectionStart` for the second paragraph counts the formula block copy.
+  const toSecond = rangeOf(r2, 0, r2, 7);
+  globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => toSecond });
+  assert.equal(player.selectionStart(area), "First.\n\n$$\nx^2 + 1\n$$\n\n".length);
+});
+
+test("copyOnlySpan maps multi-line attachment slots to real UTF-16 offsets", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeChild = (i) => ({ id: i, children: [], classList: { contains: () => false } });
+  const c0 = makeChild(0), c1 = makeChild(1), c2 = makeChild(2);
+  const el = {
+    _copyTexts: [[0, "one", 0, 0, 0], [2, "two", 0, 0, 1], [4, "three", 0, 0, 2]],
+    children: [c0, c1, c2],
+    getBoundingClientRect: () => ({ top: 0, bottom: 60 }),
+    querySelectorAll: () => [rm],
+    contains: (n) => n === el || n === rm || slots.includes(n),
+    style: {},
+    classList: { contains: () => false },
+  };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: el, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  c0.parentNode = el; c1.parentNode = el; c2.parentNode = el;
+  el.children.push(rm);
+  player.root = el;
+  player.selectableText = () => el;
+  player.areaOf = () => el;
+  const slots = [c0, c1, c2];
+  const makeRange = (start, end) => ({
+    startContainer: slots[start], startOffset: 0,
+    endContainer: slots[end], endOffset: 1,
+    intersectsNode: (n) => n === el || (slots.indexOf(n) >= start && slots.indexOf(n) <= end),
+    compareBoundaryPoints(how, other) {
+      if (how === 0) return start - other.start;
+      return end - other.end;
+    },
+  });
+  globalThis.document = {
+    createRange: () => ({
+      start: 0, end: 0, collapsed: false,
+      selectNode(n) { const i = slots.indexOf(n); this.start = i; this.end = i; this.collapsed = false; },
+      setStart(n) { this.start = slots.indexOf(n); this.collapsed = this.start > this.end; },
+      setEnd(n) { this.end = slots.indexOf(n); this.collapsed = this.start > this.end; },
+    }),
+  };
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "onetwo");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "twothree");
+  // The selection starts after the copies of the attachments before it.
+  for (const [from, to, start] of [[0, 1, 0], [1, 1, 3], [1, 2, 3], [2, 2, 6]]) {
+    const range = makeRange(from, to);
+    globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => range });
+    assert.equal(player.selectionStart(el), start);
+  }
+  // When slot 1 has no copyText, explicit 5-tuple slot indexes still map accurately.
+  el._copyTexts = [[0, "one", 0, 0, 0], [4, "three", 0, 0, 2]];
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "one");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "three");
+});
+
+test("mendTextSelection does not scan or measure all runs in a large area gap", (t) => {
+  const saved = ["document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let rectCalls = 0;
+  let queryCalls = 0;
+  const area = {
+    children: [],
+    classList: { contains: (c) => c === "nsh-area" },
+    contains: (n) => n === area,
+    querySelector: () => null,
+    querySelectorAll: () => { queryCalls++; throw new Error("must not scan .nsh-area"); },
+    getBoundingClientRect: () => { rectCalls++; return { left: 0, top: 0, right: 300, bottom: 30000 }; },
+    closest: (sel) => (sel === ".nsh-area" ? area : null),
+  };
+  const { player } = fakePlayer();
+  player.root = area;
+  player.areaOf = () => area;
+  player.areaGap = () => true;
+  player.selectableText = () => null;
+  player.textDrag = { from: [10, 500], to: [200, 520], synthetic: false };
+  globalThis.document = { elementFromPoint: () => area };
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0 });
+  assert.equal(player.mendTextSelection(), false);
+  assert.equal(queryCalls, 0);
+  assert.equal(rectCalls, 0);
+});
+
+test("mendTextSelection keeps native text anchor, ignores unmoved scrolls, and cleans up scroll listener", (t) => {
+  const saved = ["document", "getSelection", "window"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let added = 0;
+  let removed = 0;
+  let onScroll = null;
+  globalThis.window = {
+    addEventListener: (type, fn) => { if (type === "scroll") { added++; onScroll = fn; } },
+    removeEventListener: (type) => { if (type === "scroll") { removed++; onScroll = null; } },
+  };
+  const p1Text = { nodeType: 3, data: "alpha beta gamma", isConnected: true };
+  const p2Text = { nodeType: 3, data: "delta epsilon", isConnected: true };
+  const p1 = {
+    contains: (n) => n === p1 || n === p1Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  const p2 = {
+    contains: (n) => n === p2 || n === p2Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  let atFrom = p1Text;
+  let selState = { rangeCount: 1, anchorNode: p1Text, anchorOffset: 11, focusNode: p1Text, focusOffset: 16 };
+  let setCalls = 0;
+  selState.setBaseAndExtent = (a, ao, f, fo) => {
+    setCalls++;
+    selState.anchorNode = a; selState.anchorOffset = ao;
+    selState.focusNode = f; selState.focusOffset = fo;
+  };
+  globalThis.getSelection = () => selState;
+  globalThis.document = {
+    elementFromPoint: (x, y) => (y < 50 ? atFrom : p2),
+  };
+  const { player } = fakePlayer();
+  player.root = { contains: (n) => [p1, p2, p1Text, p2Text].includes(n) };
+  player.editable = () => true;
+  player.selectableText = (el) => (el === p1Text || el === p1 ? p1 : el === p2Text || el === p2 ? p2 : null);
+  player.areaOf = () => null;
+  player.areaGap = () => false;
+  player.areaSelectionChanged = () => {};
+
+  // 1. Native text press stores no anchor and ignores scroll before moving.
+  player.textDragPointer({ pointerType: "mouse", type: "pointerdown", button: 0, clientX: 80, clientY: 10, target: p1Text });
+  assert.equal(added, 1);
+  assert.equal(player.textDrag.anchor, null);
+  onScroll?.();
+  assert.equal(setCalls, 0);
+  assert.equal(selState.anchorOffset, 11);
+  assert.equal(selState.focusOffset, 16);
+
+  // Browser moves anchor to the end of the double-clicked word (16) while
+  // dragging left; mendTextSelection keeps the browser's anchor.
+  selState.anchorOffset = 16;
+  selState.focusOffset = 0;
+  player.textDragPointer({ pointerType: "mouse", type: "pointermove", button: 0, buttons: 1, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(selState.anchorNode, p1Text);
+  assert.equal(selState.anchorOffset, 16);
+  assert.equal(selState.focusOffset, 0);
+
+  player.textDragPointer({ pointerType: "mouse", type: "pointerup", button: 0, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(removed, 1);
+  assert.equal(player.textDrag, null);
+});
+
+test("a click beside a formula in its text's element selects nothing", (t) => {
+  const saved = ["document", "getSelection", "window", "getComputedStyle"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  const view = { children: [], classList: { contains: () => false }, isConnected: true,
+    getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 40 }) };
+  const run = { _copyOnly: true, textContent: "", classList: { contains: (c) => c === "nsh-run" } };
+  const formula = { nodeType: 1, children: [run, view], childNodes: [run, view], isConnected: true,
+    querySelector: () => run, contains: (n) => [formula, run, view].includes(n) };
+  view.parentNode = run.parentNode = formula;
+  let set = 0;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.document = { elementFromPoint: () => formula };
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: formula, anchorOffset: 0, focusNode: formula, focusOffset: 0, setBaseAndExtent: () => { set++; } });
+  const { player } = fakePlayer();
+  player.root = formula;
+  player.editable = () => true;
+  player.selectableText = () => formula;
+  player.areaSelectionChanged = () => {};
+  const at = { pointerType: "mouse", button: 0, clientX: 200, clientY: 20, target: formula };
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.mendTextSelection();
+  player.textDragPointer({ ...at, type: "pointerup", buttons: 0 });
+  assert.equal(set, 0);
+  // Dragged over it, the formula is selected.
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.textDragPointer({ ...at, type: "pointermove", buttons: 1, clientX: 20 });
+  assert.equal(set, 1);
+  player.clearTextDrag();
 });
 
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
@@ -10042,6 +12471,42 @@ test("links and addresses resolve against the site's base where the page names i
   }
 });
 
+test("a link to code has no address in the page", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag), activeElement: null, baseURI: "https://a.test/" };
+  try {
+    for (const siteBase of [null, "https://a.test/apps/notes/"]) {
+      const { player } = fakePlayer();
+      Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set(), siteBase });
+      player.updateAria = () => {};
+      player.updateTouchAction = () => {};
+      const link = (href) => {
+        const el = fakeElement("div", { class: "nsh-v" });
+        Object.assign(el, { _id: 6, _kind: "view", _events: new Set(["onPress"]), _frame: null });
+        player.views.set(6, el);
+        player.op_vp([, 6, { role: "link", href: "/notes" }]);
+        assert.equal(player.view(6).localName, "a");
+        player.op_vp([, 6, { role: "link", href }]);
+        return player.view(6);
+      };
+      // As the URL parser reads the scheme.
+      for (const href of ["javascript:alert(1)", "JavaScript:alert(1)", " \u0001javascript:alert(1)", "java\nscr\tipt\r:alert(1)"]) {
+        const el = link(href);
+        assert.equal(new URL(href, "https://a.test/").protocol, "javascript:");
+        assert.equal(el.localName, "div", href);
+        assert.equal(el.getAttribute("href"), null, href);
+      }
+      for (const href of ["/javascript:x", "notes?u=javascript:x", "myapp://open", "https://b.test/x", "mailto:a@b.test", "#top"]) {
+        const el = link(href);
+        assert.equal(el.localName, "a", href);
+        assert.equal(el.getAttribute("href"), siteBase ? new URL(href, siteBase).href : href);
+      }
+    }
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 /** An element whose DOM state, as a real one's, is not among its own
  * enumerable keys (`retag` copies those), listeners included; a `style`
  * attribute set as text applies nothing, as under a strict `style-src`;
@@ -10315,38 +12780,106 @@ test("a click with a modifier key on a link is the browser's: the link takes no 
   });
 });
 
-/** A document whose elements keep what `replaceRuns` and `fillRun` give
- * them: tag, attributes, classes, children (strings for text). */
+/** A document whose nodes keep what `updateRuns`, `replaceRuns` and `fillRun`
+ * give them, as a browser's do: a node put somewhere leaves where it was, and
+ * an element leaving its place loses the focus first (`focusout`, which the
+ * elements it is in hear). */
 function runDocument(baseURI) {
-  const element = (tag) => {
-    const el = {
-      localName: tag,
-      style: {},
-      childNodes: [],
-      attributes: new Map(),
-      classes: new Set(),
-      setAttribute(name, value) { el.attributes.set(name, String(value)); },
-      getAttribute: (name) => el.attributes.get(name) ?? null,
-      removeAttribute(name) {
-        el.attributes.delete(name);
-        delete el.tabIndex;
-      },
-      append(...nodes) { el.childNodes.push(...nodes); },
-      focus() { globalThis.document.activeElement = el; },
-    };
-    el.classList = {
-      add: (name) => el.classes.add(name),
-      contains: (name) => el.classes.has(name),
-      toggle: (name, on) => (on ? el.classes.add(name) : el.classes.delete(name)),
-    };
-    Object.defineProperty(el, "className", { set(value) { el.classes = new Set(value.split(" ")); } });
-    Object.defineProperty(el, "textContent", {
-      get: () => el.childNodes.map((n) => (typeof n === "string" ? n : n.textContent)).join(""),
-      set(value) { el.childNodes = [String(value)]; },
-    });
-    return el;
+  const page = {
+    baseURI,
+    activeElement: null,
+    createElement: (tag) => new Element(tag),
+    createTextNode: (data) => new Text(data),
+    createDocumentFragment: () => new Element("#fragment"),
   };
-  return { baseURI, createElement: element, createDocumentFragment: () => element("#fragment") };
+  const bubble = (type, target) => {
+    for (let el = target; el; el = el.parentNode) el.listeners[type]?.({ type, target });
+  };
+  class Node {
+    parentNode = null;
+    childNodes = [];
+    get nextSibling() {
+      const nodes = this.parentNode?.childNodes ?? [];
+      return nodes[nodes.indexOf(this) + 1] ?? null;
+    }
+    contains(node) {
+      while (node && node !== this) node = node.parentNode;
+      return node === this;
+    }
+    remove() {
+      if (this.contains(page.activeElement)) page.activeElement.blur();
+      this.parentNode?.childNodes.splice(this.parentNode.childNodes.indexOf(this), 1);
+      this.parentNode = null;
+    }
+    after(node) { this.parentNode.insertBefore(node, this.nextSibling); }
+  }
+  class Text extends Node {
+    nodeType = 3;
+    constructor(data) {
+      super();
+      this.data = data;
+    }
+    get textContent() { return this.data; }
+  }
+  class Element extends Node {
+    nodeType = 1;
+    style = {};
+    attributes = new Map();
+    classes = new Set();
+    listeners = {};
+    classList = {
+      add: (name) => this.classes.add(name),
+      contains: (name) => this.classes.has(name),
+      toggle: (name, on) => (on ? this.classes.add(name) : this.classes.delete(name)),
+    };
+    constructor(tag) {
+      super();
+      this.localName = tag;
+    }
+    get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get className() { return [...this.classes].join(" "); }
+    set className(names) { this.classes = new Set(names.split(" ")); }
+    get textContent() { return this.childNodes.map((node) => node.textContent).join(""); }
+    set textContent(text) {
+      for (const node of [...this.childNodes]) node.remove();
+      this.append(text);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name === "tabindex") delete this.tabIndex;
+    }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    append(...nodes) { for (const node of nodes) this.insertBefore(node, null); }
+    insertBefore(node, before) {
+      if (node.localName === "#fragment") {
+        for (const child of [...node.childNodes]) this.insertBefore(child, before);
+        return;
+      }
+      const child = typeof node === "string" ? new Text(node) : node;
+      child.remove();
+      this.childNodes.splice(before ? this.childNodes.indexOf(before) : this.childNodes.length, 0, child);
+      child.parentNode = this;
+    }
+    /** Of `":scope > .a, :scope > .b"`. */
+    querySelectorAll(selector) {
+      const names = selector.split(", ").map((part) => part.replace(":scope > .", ""));
+      return this.children.filter((child) => names.some((name) => child.classes.has(name)));
+    }
+    matches(selector) { return selector === ":focus-visible"; }
+    focus() {
+      page.activeElement?.blur();
+      page.activeElement = this;
+      bubble("focusin", this);
+    }
+    blur() {
+      page.activeElement = null;
+      bubble("focusout", this);
+    }
+  }
+  return page;
 }
 
 test("a link of text that goes somewhere a browser opens is an a, any other a span", () => {
@@ -10374,7 +12907,7 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     ]);
     const [run] = inserted.childNodes;
     assert.equal(run.textContent, text, "the run's characters, in their order");
-    const links = run.childNodes.filter((n) => typeof n !== "string");
+    const links = run.children;
     const drawn = links.map((l) => [l.localName, l.textContent, l.getAttribute("href"), l.classes.has("nsh-link"), l._link.node]);
     assert.deepEqual(drawn, [
       ["a", "the guide", "https://example.com/guide", true, 10],
@@ -10415,7 +12948,7 @@ function runText(props = {}) {
 }
 
 /** The elements of the links in the runs of text `el`, in text order. */
-const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.childNodes.filter((n) => typeof n !== "string"));
+const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.children);
 
 test("links of text are stops of Tab after their text, a link over two lines once", () => {
   const savedDocument = globalThis.document;
@@ -10495,8 +13028,8 @@ test("the keyboard focus on a link of text is its focus, and stays as the text i
     assert.deepEqual(states, [[10, 4], [10, 0], [11, 4]]);
     const focusEvents = () => sent.filter(([name]) => name === "onFocus" || name === "onBlur").map(([name]) => name);
     assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus"]);
-    // Drawn again (a `focus:` style): the notes' new element has the focus
-    // and the ring, with no blur or focus between.
+    // Drawn again (a `focus:` style): the notes have the focus and the
+    // ring, with no blur or focus between.
     draw(both);
     [guide, notes] = linkParts(el);
     assert.equal(document.activeElement, notes);
@@ -10508,6 +13041,250 @@ test("the keyboard focus on a link of text is its focus, and stays as the text i
     assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus", "onBlur"]);
   } finally {
     globalThis.document = savedDocument;
+  }
+});
+
+/** Runs `use` with a text on a page: `draw` draws it as the core sends it
+ * (`op_t`), `nodes` are the nodes in it and `links` the elements of its links,
+ * in text order, and `heard` what the core hears. */
+function drawnText(use) {
+  const savedDocument = globalThis.document;
+  globalThis.document = runDocument("https://site.test/app/");
+  try {
+    const { player } = fakePlayer();
+    const text = Object.assign(document.createElement("div"), { _id: 5, _animation: {} });
+    const heard = [];
+    Object.assign(player, {
+      view: () => text,
+      styleClass: (name) => name ?? null,
+      call() {},
+      event: (id, name) => heard.push(`${id} ${name}`),
+      mouseEvent: () => null,
+    });
+    const draw = (runs, links, backgrounds = null) =>
+      player.op_t(["t", 5, 0, 0, 300, 60, runs, ["plain", "link", "hovered"], true, null, null, backgrounds, links]);
+    const nodes = (el = text) => el.childNodes.flatMap((node) => [node, ...nodes(node)]);
+    use({ text, draw, nodes, links: () => nodes().filter((node) => node._link), heard });
+  } finally {
+    globalThis.document = savedDocument;
+  }
+}
+
+test("a text whose links take another style or place keeps all its nodes", () => {
+  drawnText(({ text, draw, nodes }) => {
+    const links = [
+      [10, ["onPress", "onMouseEnter", "onMouseLeave"], 1, "https://example.com/guide"],
+      [11, ["onPress"], 1],
+    ];
+    const runs = (style, x) => [
+      [x, 0, "see ", 0, 0],
+      [x + 30, 0, "the guide", style, 4, [[0, 9, 0]], " "],
+      [x, 20, "or these notes", 0, 14, [[9, 14, 1]]],
+    ];
+    const shown = () => text.children.map((run) => [run.className, run.style.left, run.textContent]);
+    draw(runs(1, 0), links);
+    assert.deepEqual(shown(), [
+      ["nsh-run plain", "0px", "see "],
+      ["nsh-run link", "30px", "the guide"],
+      ["nsh-run plain", "0px", "or these notes"],
+    ]);
+    const had = nodes();
+    draw(runs(2, 5), links);
+    assert.deepEqual(shown(), [
+      ["nsh-run plain", "5px", "see "],
+      ["nsh-run hovered", "35px", "the guide"],
+      ["nsh-run plain", "5px", "or these notes"],
+    ]);
+    const kept = nodes();
+    assert.ok(kept.length === had.length && kept.every((node, i) => node === had[i]), "the same nodes");
+    // Words that come after its links get a run of their own.
+    draw([...runs(2, 5), [5, 40, "and more", 0, 28]], links);
+    assert.equal(text.children.at(-1).textContent, "and more");
+    assert.ok(had.every((node) => text.contains(node)), "the nodes before the new words");
+  });
+});
+
+test("a link's element stays in the page as the runs of its text are made again", () => {
+  drawnText(({ text, draw, links }) => {
+    const record = [[10, ["onPress", "onMouseEnter", "onMouseLeave"], 1, "https://example.com/guide"]];
+    // A link with no style of its own is in the run of the words around it;
+    // its `hover:` style splits the run.
+    const plain = [[0, 0, "see the guide now", 0, 0, [[4, 13, 0]]]];
+    const hovered = [[0, 0, "see ", 0, 0], [30, 0, "the guide", 2, 4, [[0, 9, 0]]], [90, 0, " now", 0, 13]];
+    draw(plain, record);
+    const [link] = links();
+    const words = link.firstChild;
+    const drawnAs = (runs, backgrounds) => {
+      draw(runs, record, backgrounds);
+      assert.equal(text.textContent, "see the guide now");
+      const now = links();
+      assert.ok(now.length === 1 && now[0] === link, "the same element, once");
+      assert.ok(link.firstChild === words, "the same text node");
+    };
+    drawnAs(hovered);
+    drawnAs(hovered, [[30, 0, 60, 20, 4, "yellow"]]);
+    drawnAs(plain);
+    // Over two lines it has a second element, which goes as one line holds it.
+    draw([[0, 0, "see the", 0, 0, [[4, 7, 0]], " "], [0, 20, "guide now", 0, 8, [[0, 5, 0]]]], record);
+    assert.deepEqual(links().map((part) => [part === link, part.textContent]), [[true, "the"], [false, "guide"]]);
+    draw(plain, record);
+    assert.deepEqual(links().map((part) => [part === link, part.textContent]), [[true, "the guide"]]);
+    // Cut off by a line limit, it has none.
+    draw(hovered, record);
+    draw([hovered[0]], record);
+    assert.deepEqual([text.textContent, text._links[0].parts.length], ["see ", 0]);
+  });
+});
+
+test("another link, or one drawn as another element, has a new element; the link beside it keeps its own", () => {
+  drawnText(({ draw, links }) => {
+    const runs = [[0, 0, "guide and notes", 0, 0, [[0, 5, 0], [10, 15, 1]]]];
+    const drawn = (guide) => {
+      draw(runs, [guide, [11, ["onPress"], 1]]);
+      return links();
+    };
+    let [guide, notes] = drawn([10, ["onPress"], 1]);
+    for (const [tag, record] of [
+      ["a", [10, ["onPress"], 1, "https://example.com/guide"]],
+      ["span", [10, ["onPress"], 1]],
+      ["span", [12, ["onPress"], 1]],
+    ]) {
+      const [next, beside] = drawn(record);
+      assert.deepEqual([next.localName, next._link.node], [tag, record[0]]);
+      assert.ok(next !== guide, "a new element");
+      assert.ok(beside === notes, "the notes' own");
+      guide = next;
+    }
+  });
+});
+
+test("a link keeps its element as links come and go before it", () => {
+  drawnText(({ draw, links }) => {
+    const words = { 9: "first", 10: "guide", 11: "notes" };
+    // Each link in a run of its own, named by its place among the links.
+    const drawn = (...nodes) => {
+      draw(nodes.map((node, i) => [i * 50, 0, words[node], 1, i * 5, [[0, 5, i]]]), nodes.map((node) => [node, ["onPress"], 1]));
+      assert.deepEqual(links().map((part) => [part._link.node, part.textContent]), nodes.map((node) => [node, words[node]]));
+      return links();
+    };
+    const [guide, notes] = drawn(10, 11);
+    const more = drawn(9, 10, 11);
+    assert.ok(more[1] === guide && more[2] === notes, "after a new link");
+    const [last] = drawn(11);
+    assert.ok(last === notes, "after links that went");
+  });
+});
+
+test("a text of many links finds the ones it has without a search for each", () => {
+  drawnText(({ text, draw, links }) => {
+    const count = 200;
+    const drawn = (first) => {
+      const nodes = Array.from({ length: count }, (_, i) => first + i);
+      draw([[0, 0, "word ".repeat(count), 0, 0, nodes.map((_, i) => [i * 5, i * 5 + 4, i])]],
+        nodes.map((node) => [node, ["onPress"], 1]));
+      assert.deepEqual(links().map((part) => part._link.node), nodes);
+      return links();
+    };
+    const had = drawn(1000);
+    // How often the links it has are asked for their nodes.
+    let reads = 0;
+    for (const link of text._links) {
+      const { node } = link;
+      Object.defineProperty(link, "node", { get: () => (reads++, node) });
+    }
+    // One more before them, and the last one gone.
+    const now = drawn(999);
+    assert.ok(now.slice(1).every((part, i) => part === had[i]), "their elements");
+    assert.ok(reads < 10 * count, `${reads} reads for ${count} links`);
+  });
+});
+
+test("a text keeps the runs it was drawn with only while it has links", () => {
+  drawnText(({ text, draw }) => {
+    const plain = [[0, 0, "the guide", 0, 0]], linked = [[0, 0, "the guide", 0, 0, [[4, 9, 0]]]];
+    draw(plain, null);
+    assert.ok(!("_linkRuns" in text), "nothing more on the element of a text that has none");
+    draw(linked, [[10, ["onPress"], 1]]);
+    assert.equal(text._linkRuns, linked);
+    draw(plain, null);
+    assert.equal(text._linkRuns, null, "let go of with the links");
+  });
+});
+
+test("a run whose links hold other characters is drawn as a new text is", () => {
+  const link = (node) => [node, ["onPress"], 1, `https://example.com/${node}`];
+  const run = (text, parts, join = 0) => [0, 0, text, 0, 0, parts, null, null, false, null, join];
+  const base = [run("one two six", [[0, 3, 0], [4, 7, 1]])];
+  /** What a text shows once it was drawn as each of `runs`. */
+  const shown = (...drawings) => {
+    let page;
+    drawnText(({ text, draw }) => {
+      for (const runs of drawings) draw(runs, [link(10), link(11)]);
+      const read = (node) => node.nodeType === 3 ? node.data
+        : [node.localName, node._link?.node ?? null, node.getAttribute("href"), ...node.childNodes.map(read)];
+      page = text.childNodes.map(read);
+    });
+    return page;
+  };
+  for (const [what, runs] of Object.entries({
+    "the words beside its links": [run("one two ten", [[0, 3, 0], [4, 7, 1]])],
+    "where a link starts": [run("one two six", [[1, 3, 0], [4, 7, 1]])],
+    "where a link ends": [run("one two six", [[0, 3, 0], [4, 6, 1]])],
+    "which link it is": [run("one two six", [[0, 3, 1], [4, 7, 0]])],
+    "fewer links": [run("one two six", [[0, 3, 0]])],
+    "more links": [run("one two six", [[0, 3, 0], [4, 7, 1], [8, 11, 1]])],
+    "none": [run("one two six", null)],
+    "a line more, with a link": [...base, run("ten more", [[0, 3, 1]])],
+    "joined to the run before it": [run("one two six", [[0, 3, 0], [4, 7, 1]], 1)],
+  })) {
+    assert.notDeepEqual(shown(runs), shown(base), what);
+    assert.deepEqual(shown(base, runs), shown(runs), what);
+    assert.deepEqual(shown(runs, base), shown(base), `${what}, and back`);
+  }
+});
+
+test("a link's kept element has what the link says now", () => {
+  const whole = [[0, 0, "the guide, notes", 0, 0, [[0, 9, 0], [11, 16, 1]]]];
+  const split = [[0, 0, "the guide", 1, 0, [[0, 9, 0]]], [60, 0, ", notes", 0, 9, [[2, 7, 1]]]];
+  // In place, and with its runs made again.
+  for (const runs of [whole, split]) {
+    drawnText(({ text, draw, links, heard }) => {
+      const said = () => links().map((part) =>
+        [part.getAttribute("href"), part.getAttribute("role"), part.tabIndex, part.classes.has("nsh-link")]);
+      draw(whole, [[10, ["onPress"], 0, "https://example.com/old"], [11, ["onPress"], 0]]);
+      const [guide, notes] = links();
+      assert.deepEqual(said(), [["https://example.com/old", null, -1, true], [null, "link", undefined, true]]);
+      assert.deepEqual(Object.keys(text.listeners), []);
+      draw(runs, [[10, ["onPress"], 1, "https://example.com/new"], [11, ["onMouseEnter"], 0]]);
+      const now = links();
+      assert.ok(now[0] === guide && now[1] === notes, "the same elements");
+      assert.deepEqual(said(), [["https://example.com/new", null, 0, true], [null, null, undefined, false]]);
+      // The text listens to what no link of it asked for before.
+      guide.focus();
+      text.listeners.pointerover({ type: "pointerover", pointerType: "mouse", target: notes });
+      assert.deepEqual(heard, ["10 onFocus", "11 onMouseEnter"]);
+    });
+  }
+});
+
+test("a link's element keeps the keyboard focus as its text is drawn again, until it is no stop", () => {
+  const whole = [[0, 0, "see the guide", 0, 0, [[4, 13, 0]]]];
+  const split = [[0, 0, "see ", 0, 0], [30, 0, "the guide", 2, 4, [[0, 9, 0]]]];
+  const guide = (stop) => [[10, ["onPress"], stop, "https://example.com/guide"]];
+  // In place, and with its runs made again.
+  for (const runs of [whole, split]) {
+    drawnText(({ draw, links, heard }) => {
+      draw(whole, guide(1));
+      const [link] = links();
+      link.focus();
+      draw(runs, guide(1));
+      assert.ok(document.activeElement === link, "the same element has the focus");
+      assert.ok(link.classes.has("nsh-link-focus"), "with its ring");
+      assert.deepEqual(heard, ["10 onFocus"], "and never lost it");
+      draw(runs, guide(0));
+      assert.ok(document.activeElement === null && !link.classes.has("nsh-link-focus"));
+      assert.deepEqual(heard, ["10 onFocus", "10 onBlur"]);
+    });
   }
 });
 
@@ -10562,6 +13339,60 @@ test("focus() on a link of text focuses its stop", () => {
   }
   assert.deepEqual(focused, [[10, { focusVisible: true, preventScroll: true }, true]]);
   assert.equal(player.linkFocusCall, false);
+});
+
+test("focus() on a web view focuses its page, unless it is kept out or disabled", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const web = (id, props = null, parentElement = null) => ({
+    _id: id,
+    _props: props,
+    tabIndex: -1,
+    parentElement,
+    _frameEl: { focus(options) { focused.push([id, options]); } },
+  });
+  const later = Object.assign(web(5), { isConnected: false });
+  const all = [web(2), web(3, { focusable: false }), web(4, null, { _props: { disabled: true } }), later];
+  player.root = {};
+  player.views = new Map(all.map((el) => [el._id, el]));
+  for (const { _id } of all) player.op_cmd(["cmd", _id, "focus"]);
+  assert.deepEqual(focused, [[2, { preventScroll: true }]]);
+  assert.equal(player.pressFocus, all[0]._frameEl);
+  // One not in the page yet takes it once the batch has put it there.
+  assert.deepEqual([...player.focusing], [later]);
+});
+
+test("a web view's page takes the focus its frame got before it loaded, once, and only while the frame has it", () => {
+  const { player } = fakePlayer();
+  const savedDocument = globalThis.document;
+  const calls = [];
+  const frame = {
+    getAttribute: () => "https://b.test/",
+    hasAttribute: () => false,
+    focus() { calls.push("focus"); globalThis.document.activeElement = frame; },
+    blur() { calls.push("blur"); globalThis.document.activeElement = null; },
+  };
+  globalThis.document = { activeElement: null };
+  try {
+    const el = { _id: 2, _events: new Set(), tabIndex: -1, _frameEl: frame };
+    player.focusPressable(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["focus", "blur", "focus"]);
+    // A navigation of the page's own keeps what the page focused.
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+    // Another page replaces the one with the keyboard.
+    player.webLoading(el);
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), ["blur", "focus"]);
+    // The app took the focus back while the page loaded.
+    player.webLoading(el);
+    globalThis.document.activeElement = null;
+    player.webLoaded(el);
+    assert.deepEqual(calls.splice(0), []);
+  } finally {
+    globalThis.document = savedDocument;
+  }
 });
 
 test("a link of text is an a for web pages, paths of the site, mail and phone", () => {
@@ -10729,8 +13560,10 @@ test("Shift+F10 and the Menu key on a focused link inside a ContextMenu's trigge
 
 test("a web view's relative URL is the site's where the page names its base", () => {
   const savedLocation = globalThis.location;
+  const savedDocument = globalThis.document;
   // Opened at one of the app's routes, below the site's base.
   globalThis.location = { href: "https://a.test/apps/x/a/b", origin: "https://a.test" };
+  globalThis.document = { baseURI: "https://a.test/apps/x/a/b" };
   try {
     const { player } = fakePlayer();
     const frame = fakeElement("iframe");
@@ -10748,11 +13581,226 @@ test("a web view's relative URL is the site's where the page names its base", ()
     player.siteBase = null;
     assert.equal(load("help/index.html"), "help/index.html");
     assert.equal(el._webUrl, "help/index.html");
+    // Web pages of other sites keep their origin; what has the player's origin, or would take it, does not.
+    const keepsOrigin = (url) => { load(url); return frame.getAttribute("sandbox").includes("allow-same-origin"); };
+    for (const base of [null, "https://a.test/apps/x/"]) {
+      player.siteBase = base;
+      assert.equal(keepsOrigin("https://b.test/doc"), true);
+      assert.equal(keepsOrigin("http://a.test/doc"), true);
+      for (const url of ["https://a.test/doc", "/doc", "doc", "about:blank", "about:srcdoc", "data:text/html,a", "blob:https://a.test/1"]) {
+        assert.equal(keepsOrigin(url), false, url);
+      }
+    }
   } finally {
     if (savedLocation === undefined) delete globalThis.location;
     else globalThis.location = savedLocation;
+    globalThis.document = savedDocument;
   }
 });
+
+/** A player with one web view that reports, on an engine whose overlay
+ * Escape binding is `engine.escape`; `posted` is what the page was told. */
+function reportingPlayer(t) {
+  const { player, sent } = fakePlayer();
+  const engine = { escape: -1, presses: [], commands: [] };
+  Object.assign(player.wasm, {
+    nsh_overlay_escape: () => engine.escape,
+    nsh_press_on_native: (...args) => { engine.presses.push(args); return -1; },
+    nsh_key_command: (id) => { engine.commands.push(id); return -1; },
+  });
+  const posted = [];
+  const frame = {
+    offsetWidth: 200,
+    offsetHeight: 100,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 400, height: 50 }),
+    closest: () => null,
+  };
+  const el = { _id: 8, _frameEl: frame, _reports: true, _port: { postMessage: (data) => posted.push(data) } };
+  frame.parentNode = el;
+  player.root = { children: [], contains: (node) => node === frame };
+  player.reporting = new Set([el]);
+  player.windowLayer = () => null;
+  player.pointTransform = () => [5, 5, 1, 1];
+  return { player, sent, engine, posted, frame, el };
+}
+
+const modal = (config, events = []) =>
+  ({ _kind: "modal", _id: 3, _modal: config, _events: new Set(events) });
+
+test("a web view's page is told when an Escape would close something", (t) => {
+  const { player, posted } = reportingPlayer(t);
+  player.syncPages();
+  player.syncPages();
+  player.op_oe(["oe", true]);
+  player.op_oe(["oe", false]);
+  assert.deepEqual(posted, [{ closes: false }, { closes: true }, { closes: false }]);
+  for (const [config, events, closes] of [
+    [{}, [], true],
+    [{ closeOnEscape: false }, [], false],
+    [{ closeOnEscape: false }, ["onRequestClose"], true],
+    [{ closeOnEscape: true, closing: true }, [], false],
+  ]) {
+    player.root.children = [modal(config, events)];
+    assert.equal(player.modalCloses(), closes, JSON.stringify([config, events]));
+  }
+});
+
+test("a press a web view's page reports is placed in the window", (t) => {
+  const { player, engine, el } = reportingPlayer(t);
+  // The frame is drawn at twice its width and half its height.
+  player.pageInput(el, { press: [30, 40] });
+  player.pageInput(el, { press: [Number.NaN, 1] });
+  player.pageInput(el, { press: ["1", 2] });
+  assert.deepEqual(engine.presses, [[8, 65, 35]]);
+});
+
+test("an Escape a web view's page reports cancels the overlay, else the modal", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  t.after(() => { globalThis.document = savedDocument; });
+  globalThis.document = { activeElement: frame };
+  let backs = 0, bound = -1;
+  player.back = () => { backs++; };
+  player.wasm.nsh_key = () => bound;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 0]);
+  player.root.children = [modal({})];
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 1]);
+  engine.escape = 0xffffffff;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff], 1]);
+  // The app's own binding goes first, as for a key the player hears.
+  engine.escape = -1;
+  bound = 7;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff, 7], 1]);
+  // One that passes the key on (`passThrough`).
+  bound = -3 - 8;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[0xffffffff, 7, 8], 2]);
+});
+
+test("a page that cannot have the user's input reports none", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  t.after(() => { globalThis.document = savedDocument; });
+  globalThis.document = { activeElement: {} };
+  let backs = 0;
+  player.back = () => { backs++; };
+  player.wasm.nsh_key = () => -1;
+  player.root.children = [modal({})];
+  player.pageInput(el, { escape: true });
+  engine.escape = 0xffffffff;
+  player.pageInput(el, { escape: true });
+  assert.deepEqual([engine.commands, backs], [[], 0], "the keyboard is not in the page");
+  frame.closest = (selector) => (selector === "[inert]" ? {} : null);
+  player.pageInput(el, { press: [30, 40] });
+  assert.deepEqual(engine.presses, [], "the page is under a modal");
+});
+
+test("a modal that changes whether Escape closes it tells the pages", (t) => {
+  const { player, posted } = reportingPlayer(t);
+  const el = { ...modal({}), isConnected: false };
+  player.root.children = [el];
+  player.view = () => el;
+  player.syncPages();
+  player.op_mc([0, 3, 0, false]);
+  player.op_mc([0, 3, 0, true]);
+  player.op_mc([0, 3, 0, true, true]);
+  assert.deepEqual(posted, [{ closes: true }, { closes: false }, { closes: true }, { closes: false }]);
+});
+
+test("focus going into a page that reports nothing is a press on its web view", (t) => {
+  const { player, engine, frame, el } = reportingPlayer(t);
+  const savedDocument = globalThis.document;
+  globalThis.document = { activeElement: frame };
+  try {
+    player.blurredIntoPage();
+    assert.deepEqual(engine.presses, [], "a page that reports tells its own presses");
+    el._reports = false;
+    player.blurredIntoPage();
+    assert.deepEqual(engine.presses, [[8, 205, 40]]);
+    globalThis.document = { activeElement: {}, hasFocus: () => true };
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 1);
+    // The app's own `focus()` is no press; the next move into the page is.
+    frame.focus = () => { globalThis.document.activeElement = frame; };
+    player.focusPage(frame);
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 1);
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 2);
+    // The browser refuses it under a modal: the next move is the user's.
+    globalThis.document.activeElement = {};
+    frame.focus = () => {};
+    player.focusPage(frame);
+    globalThis.document.activeElement = frame;
+    player.blurredIntoPage();
+    assert.equal(engine.presses.length, 3);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+const bridgeFile = await readFile(new URL("browser/web-bridge.js", import.meta.url), "utf8");
+
+for (const [copy, script] of [["inline", webBridge("secret")], ["file", bridgeFile]]) {
+  test(`a web view's bridge takes Escape only while something closes on it (${copy})`, () => {
+    const listeners = {};
+    const sent = [];
+    const parent = {};
+    const window = {};
+    class MessagePort { postMessage(data) { sent.push(data); } }
+    const port = new MessagePort();
+    const realm = createContext({
+      window,
+      MessagePort,
+      parent,
+      document: { currentScript: { dataset: { nshToken: "secret" } } },
+      addEventListener: (type, listener) => (listeners[type] ??= []).push(listener),
+    });
+    runInContext(script, realm);
+    // The page can replace what the bridge calls, but not make it send an object.
+    runInContext("String = (data) => data; Array.prototype.push = function () { this[this.length] = { escape: true }; }", realm);
+    const fire = (type, fields = {}) => {
+      const event = { type, isTrusted: true, prevented: false, stopped: false, ...fields };
+      event.preventDefault = () => { event.prevented = true; };
+      event.stopImmediatePropagation = () => { event.stopped = true; };
+      for (const listener of listeners[type]) listener(event);
+      return event;
+    };
+    const taken = (type, fields) => {
+      const event = fire(type, { key: "Escape", ...fields });
+      assert.equal(event.prevented, event.stopped);
+      return event.prevented;
+    };
+    // What it sends was made in the script's own realm.
+    const told = () => JSON.parse(JSON.stringify(sent.splice(0)));
+    window.nsh.postMessage("early");
+    fire("message", { source: parent, data: "nsh:web", ports: [port] });
+    assert.deepEqual(told(), ["secret", "[object Object]"]);
+    window.nsh.postMessage({ escape: true });
+    assert.deepEqual(told(), ["[object Object]"]);
+    assert.equal(taken("keydown"), false);
+    assert.equal(taken("keyup"), false);
+    fire("pointerdown", { clientX: 4, clientY: 5 });
+    fire("pointerdown", { isTrusted: false, clientX: 1, clientY: 1 });
+    assert.deepEqual(told(), [{ press: [4, 5] }]);
+    port.onmessage({ data: { closes: true } });
+    for (const fields of [{ isTrusted: false }, { isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { metaKey: true }]) {
+      assert.equal(taken("keydown", fields), false, JSON.stringify(fields));
+    }
+    assert.equal(taken("keydown"), true);
+    // What was open closed: the held key is still not the page's.
+    port.onmessage({ data: { closes: false } });
+    assert.equal(taken("keydown", { repeat: true }), true);
+    assert.equal(taken("keyup"), true);
+    assert.deepEqual(told(), [{ escape: true }]);
+    assert.equal(taken("keydown"), false);
+    assert.deepEqual(told(), []);
+  });
+}
 
 test("window blur resets hoverButtons and cancels all active pointers", () => {
   const windowListeners = new Map();
@@ -11002,7 +14050,7 @@ test("after a two-finger transform gesture ends, the remaining finger reports it
     touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
     layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
     press, longPress: press, pressed: true,
-    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    pan: null, pans: [{ el: pan, scrolls: [scroll] }], scroll, scrolls: [scroll],
     zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
   };
   player.pointers = new Map([[1, a], [2, b]]);
@@ -11054,7 +14102,7 @@ test("after a two-finger pinch zoom ends, the remaining finger reports its touch
     touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
     layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
     press, longPress: press, pressed: true,
-    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    pan: null, pans: [{ el: pan, scrolls: [scroll] }], scroll, scrolls: [scroll],
     zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
   };
   player.pointers = new Map([[1, a], [2, b]]);
@@ -11526,6 +14574,68 @@ test("a value is aria-value* on a range widget only", () => {
   assert.equal(slider.attrs.get("aria-valuemin"), "0");
   assert.equal(slider.attrs.get("aria-valuemax"), "100");
   assert.equal(slider.attrs.get("aria-valuetext"), "40 percent");
+  // A splitter maps to ARIA separator, keeps range attributes and orientation,
+  // and defaults aria-valuenow to 0 only while focusable without a value.
+  const splitter = element({
+    role: "splitter",
+    label: "Resize sidebar",
+    orientation: "vertical",
+    value: [100, 200, 150, null],
+  });
+  player.updateAria(splitter);
+  assert.equal(splitter.attrs.get("role"), "separator");
+  assert.equal(splitter.attrs.get("aria-label"), "Resize sidebar");
+  assert.equal(splitter.attrs.get("aria-orientation"), "vertical");
+  assert.equal(splitter.attrs.get("aria-valuemin"), "100");
+  assert.equal(splitter.attrs.get("aria-valuemax"), "200");
+  assert.equal(splitter.attrs.get("aria-valuenow"), "150");
+});
+
+test("focusable splitter without a value defaults aria-valuenow to 0 and clears it when unfocusable", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const listeners = new Map();
+  const el = {
+    _id: 2,
+    _kind: "view",
+    _props: { role: "splitter", label: "Resize", orientation: "vertical", focusable: true },
+    _frame: [0, 0, 8, 200],
+    attrs,
+    parentNode: null,
+    get tabIndex() {
+      return attrs.has("tabindex") ? Number(attrs.get("tabindex")) : -1;
+    },
+    set tabIndex(v) {
+      attrs.set("tabindex", String(v));
+    },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    hasAttribute: (name) => attrs.has(name),
+    setAttribute: (name, value) => attrs.set(name, String(value)),
+    removeAttribute: (name) => attrs.delete(name),
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    blur() {},
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    player.updateFocusable(el);
+    assert.equal(attrs.get("role"), "separator");
+    assert.equal(attrs.get("tabindex"), "0");
+    assert.equal(attrs.get("aria-orientation"), "vertical");
+    assert.equal(attrs.get("aria-valuenow"), "0");
+    // Explicit numeric value overrides the fallback.
+    el._props.value = [50, 300, 120, null];
+    player.updateFocusable(el);
+    assert.equal(attrs.get("aria-valuenow"), "120");
+    // Non-focusable separator without a value omits aria-valuenow.
+    el._props.value = null;
+    el._props.focusable = false;
+    player.updateFocusable(el);
+    assert.equal(attrs.has("tabindex"), false);
+    assert.equal(attrs.has("aria-valuenow"), false);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });
 
 /** A player and a fake DOM for a value that describes its view: views with
@@ -11775,6 +14885,75 @@ test("a range widget keeps aria-value* and no description; an input's field hold
     settle();
     assert.equal(late._field.attrs.has("aria-describedby"), false);
     assert.equal(valueNodes().filter(shown).length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("a spinbutton input places its role and range on its field and keeps them across refreshes", () => {
+  const { player, valueNodes, view, settle, restore } = describingPlayer();
+  try {
+    const field = view(4, {});
+    field.tagName = "INPUT";
+    const spin = view(2, { role: "spinbutton", label: "Quantity", value: [1, 99, 12, "12 items"] });
+    spin._field = field;
+    player.updateAria(spin);
+    settle();
+    assert.equal(spin.attrs.has("role"), false);
+    for (const name of ["aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext", "aria-label"]) {
+      assert.equal(spin.attrs.has(name), false, `wrapper should not hold ${name}`);
+    }
+    assert.equal(field.attrs.get("role"), "spinbutton");
+    assert.equal(field.attrs.get("aria-label"), "Quantity");
+    assert.equal(field.attrs.get("aria-valuemin"), "1");
+    assert.equal(field.attrs.get("aria-valuemax"), "99");
+    assert.equal(field.attrs.get("aria-valuenow"), "12");
+    assert.equal(field.attrs.get("aria-valuetext"), "12 items");
+    assert.equal(valueNodes().length, 0);
+
+    // Reapplying fieldAria (e.g. on style/config refresh) preserves spinbutton role and range.
+    player.fieldAria(spin, field);
+    assert.equal(field.attrs.get("role"), "spinbutton");
+    assert.equal(field.attrs.get("aria-valuemin"), "1");
+    assert.equal(field.attrs.get("aria-valuemax"), "99");
+    assert.equal(field.attrs.get("aria-valuenow"), "12");
+    assert.equal(field.attrs.get("aria-valuetext"), "12 items");
+
+    // Props arriving before the field move cleanly onto the field once attached.
+    const late = view(6, { role: "spinbutton", label: "Port", value: [1, 65535, 8080, null] });
+    player.updateAria(late);
+    assert.equal(late.attrs.get("role"), "spinbutton");
+    assert.equal(late.attrs.get("aria-valuenow"), "8080");
+    const lateField = view(8, {});
+    lateField.tagName = "INPUT";
+    late._field = lateField;
+    player.fieldAria(late, lateField);
+    assert.equal(late.attrs.has("role"), false);
+    assert.equal(late.attrs.has("aria-valuemin"), false);
+    assert.equal(late.attrs.has("aria-valuemax"), false);
+    assert.equal(late.attrs.has("aria-valuenow"), false);
+    assert.equal(lateField.attrs.get("role"), "spinbutton");
+    assert.equal(lateField.attrs.get("aria-label"), "Port");
+    assert.equal(lateField.attrs.get("aria-valuemin"), "1");
+    assert.equal(lateField.attrs.get("aria-valuemax"), "65535");
+    assert.equal(lateField.attrs.get("aria-valuenow"), "8080");
+    assert.equal(lateField.attrs.has("aria-valuetext"), false);
+
+    // Changing away from spinbutton clears the range attributes from the field.
+    spin._props = { role: "textbox", label: "Quantity", value: [1, 99, 12, "12 items"] };
+    player.updateAria(spin);
+    assert.equal(field.attrs.get("role"), "textbox");
+    for (const name of ["aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-valuetext"]) {
+      assert.equal(field.attrs.has(name), false, `textbox field should not hold ${name}`);
+    }
+
+    // A non-input spinbutton view without a field keeps role and range on itself.
+    const plain = view(10, { role: "spinbutton", label: "Step", value: [0, 10, 5, null] });
+    player.updateAria(plain);
+    assert.equal(plain.attrs.get("role"), "spinbutton");
+    assert.equal(plain.attrs.get("aria-valuemin"), "0");
+    assert.equal(plain.attrs.get("aria-valuemax"), "10");
+    assert.equal(plain.attrs.get("aria-valuenow"), "5");
   } finally {
     restore();
   }
@@ -12331,6 +15510,78 @@ test("mediaSession drives navigator.mediaSession, ignores unsupported actions, a
   }
 });
 
+test("a view's inset shadows are drawn inside its border and under all it holds", () => {
+  const { player } = fakePlayer();
+  // An element with what `op_s` uses of the DOM.
+  const element = () => {
+    const nodes = [];
+    let names = new Set();
+    const el = {
+      nodes,
+      _animation: {},
+      style: {},
+      get className() { return [...names].join(" "); },
+      set className(v) { names = new Set(v.split(" ")); },
+      classList: {
+        add: (n) => names.add(n),
+        remove: (n) => names.delete(n),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+      },
+      get firstChild() { return nodes[0] ?? null; },
+      get nextSibling() { return el.parentNode?.nodes[el.parentNode.nodes.indexOf(el) + 1] ?? null; },
+      insertBefore(node, before) {
+        node.remove?.();
+        nodes.splice(before ? nodes.indexOf(before) : nodes.length, 0, node);
+        node.parentNode = el;
+      },
+      remove() {
+        el.parentNode?.nodes.splice(el.parentNode.nodes.indexOf(el), 1);
+        el.parentNode = null;
+      },
+    };
+    return el;
+  };
+  const el = element();
+  const child = Object.assign(element(), { _kind: "view" });
+  el.insertBefore(child, null);
+  player.views = new Map([[1, el]]);
+  const rules = {
+    "nsh-t-plain": {},
+    "nsh-t-clips": { overflow: "clip" },
+    "nsh-t-border": {},
+    "nsh-t-inset": { boxShadow: "inset 0 0 0 4px red" },
+  };
+  for (const [name, style] of Object.entries(rules)) CLASSES.rules.set(name, { style });
+  const saved = globalThis.document;
+  globalThis.document = { createElement: element };
+  try {
+    const style = (view, border) => player.op_s([, 1, view, border, null, null]);
+    style("nsh-t-plain", "nsh-t-border");
+    assert.deepEqual(el.nodes, [el._border, child]);
+    // The box has the border's class, for its widths and corners.
+    style("nsh-t-plain", "nsh-t-inset");
+    const box = el._inset;
+    assert.equal(box.className, "nsh-inset nsh-t-inset");
+    assert.deepEqual(el.nodes, [box, el._border, child]);
+    // A view that clips has its border over its children, not its shadows.
+    style("nsh-t-clips", "nsh-t-inset");
+    assert.equal(el._inset, box, "the same box, so its shadow transitions");
+    assert.deepEqual(el.nodes, [box, child, el._border]);
+    style("nsh-t-clips", "nsh-t-border");
+    assert.deepEqual(el.nodes, [child, el._border]);
+    style("nsh-t-plain", "nsh-t-inset");
+    style("nsh-t-plain", null);
+    assert.deepEqual(el.nodes, [child]);
+  } finally {
+    globalThis.document = saved;
+    for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
+  }
+  // Each of the two draws its own part of the class.
+  assert.match(source, /\.nsh-border \{ box-shadow: none !important; \}/);
+  assert.match(source, /\.nsh-inset \{ border-color: transparent !important; \}/);
+});
+
 test("a view styled again in its batch with a transition starts it from the style before", () => {
   const { player } = fakePlayer();
   const names = new Set();
@@ -12376,6 +15627,109 @@ test("a view styled again in its batch with a transition starts it from the styl
   }
 });
 
+test("a view at opacity 0 that takes no pointer events sleeps once its fade has finished", async () => {
+  const { player } = fakePlayer();
+  const names = new Set();
+  const inline = new Map();
+  // The opacity transition the browser runs: it finishes when the test says.
+  let fade = null;
+  const startFade = () => {
+    let finish, cancel;
+    const finished = new Promise((resolve, reject) => ((finish = resolve), (cancel = reject)));
+    // As the browser's: its rejection on a cancel is marked handled.
+    finished.catch(() => {});
+    fade = { transitionProperty: "opacity", playState: "running", finished, finish: () => ((fade = null), finish()), cancel: () => ((fade = null), cancel()) };
+    return fade;
+  };
+  const el = {
+    _id: 1,
+    _animation: {},
+    _events: new Set(),
+    _frame: [0, 0, 100, 100],
+    isConnected: true,
+    localName: "div",
+    dataset: {},
+    style: {
+      removeProperty: (name) => inline.delete(name),
+      getPropertyValue: (name) => inline.get(name) ?? "",
+      setProperty: (name, value) => (value ? inline.set(name, value) : inline.delete(name)),
+    },
+    classList: {
+      add: (n) => names.add(n),
+      remove: (n) => names.delete(n),
+      contains: (n) => names.has(n),
+      toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+    },
+    getAnimations: () => (fade ? [fade] : []),
+    hasAttribute: () => false,
+    removeAttribute() {},
+    setAttribute() {},
+    getAttribute: () => null,
+    matches: () => false,
+  };
+  player.views = new Map([[1, el]]);
+  const transition = { transitionProperty: "opacity", transitionDuration: "90ms", transitionDelay: "0s" };
+  CLASSES.rules.set("nsh-z-shown", { style: { opacity: "1", ...transition } });
+  CLASSES.rules.set("nsh-z-faded", { style: { opacity: "0", ...transition } });
+  CLASSES.rules.set("nsh-z-off", { style: { opacity: "0" } });
+  globalThis.document = { activeElement: null };
+  const asleep = () => names.has("nsh-asleep");
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  // One style a batch, as the engine sends a fade.
+  let batch = 0;
+  const style = (name) => {
+    player.batchCount = ++batch;
+    player.op_s([, 1, name, null, null, null]);
+  };
+  try {
+    // Shown, then out of the hit test: still drawn.
+    style("nsh-z-shown");
+    player.op_vp([, 1, { pointerEvents: "none" }]);
+    await settled();
+    assert.equal(asleep(), false);
+    // Faded out: drawn while the fade runs, however long it is held, then asleep.
+    style("nsh-z-faded");
+    startFade();
+    await settled();
+    assert.equal(asleep(), false, "asleep while its fade runs");
+    fade.finish();
+    await settled();
+    assert.equal(asleep(), true);
+    // Shown again: awake in the same batch, so the fade in is drawn.
+    style("nsh-z-shown");
+    assert.equal(asleep(), false);
+    // A target again before the fade out finished: it stays awake.
+    style("nsh-z-faded");
+    const out = startFade();
+    player.op_vp([, 1, {}]);
+    out.finish();
+    await settled();
+    assert.equal(asleep(), false, "a view that takes pointer events slept");
+    // A fade cancelled by another: asleep once the one after it finishes.
+    player.op_vp([, 1, { pointerEvents: "none" }]);
+    startFade().cancel();
+    const next = startFade();
+    await settled();
+    assert.equal(asleep(), false);
+    next.finish();
+    await settled();
+    assert.equal(asleep(), true);
+    // An animation writes its opacity: awake while it does.
+    player.op_a([, 1, "opacity", "0.5"]);
+    assert.equal(asleep(), false);
+    player.op_a([, 1, "opacity", ""]);
+    await settled();
+    assert.equal(asleep(), true, "no fade runs: asleep once the batch is applied");
+    // At opacity 0 without a transition: asleep at once.
+    style("nsh-z-shown");
+    style("nsh-z-off");
+    assert.equal(asleep(), true);
+  } finally {
+    for (const name of ["nsh-z-shown", "nsh-z-faded", "nsh-z-off"]) CLASSES.rules.delete(name);
+    delete globalThis.document;
+  }
+});
+
 test("the deadline query waits for the engine call it was reached from (#6653)", () => {
   const player = Object.create(Player.prototype);
   const log = [];
@@ -12402,4 +15756,614 @@ test("the deadline query waits for the engine call it was reached from (#6653)",
   // Outside any call it still runs at once.
   player.keepDeadline();
   assert.deepEqual(log, ["apply", "applied", "deadline", "deadline"]);
+});
+
+test("cursive edge joiners wrap DOM runs and links while keeping aria-label and copied selections clean", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.document = runDocument("https://site.test/app/");
+
+  const { player } = fakePlayer();
+  player.siteBase = "https://site.test/app/";
+  player.styleClass = () => null;
+  player.lineBreaks = () => {};
+  player.installLinkHover = () => {};
+
+  // 1. `op_t` + `replaceRuns`: DOM text gets synthetic U+200D at joined edges,
+  // while `_textLabel` and `aria-label` stay free of synthetic joiners.
+  const attrs = new Map();
+  let frag = null;
+  const el = {
+    _id: 9,
+    _animation: {},
+    attrs,
+    style: {},
+    children: [],
+    childNodes: [],
+    classList: { toggle() {} },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    querySelectorAll: () => [],
+    insertBefore(f) {
+      frag = f;
+      el.children = f.childNodes;
+      el.childNodes = f.childNodes;
+    },
+  };
+  player.view = () => el;
+  // `[x, y, text, style, start, parts, after, height, rtl, spread, join]`
+  const joinedRuns = [
+    [80, 0, "ال", 0, 0, null, null, null, true, null, 2],
+    [0, 0, "قطار", 1, 2, null, null, null, true, null, 1],
+  ];
+  player.op_t(["t", 9, 0, 0, 104, 24, joinedRuns, [null, null], true, null]);
+  assert.equal(el._textLabel, "القطار");
+  assert.equal(attrs.get("aria-label"), "القطار");
+  assert.equal(frag.childNodes[0].textContent, "ال\u200d");
+  assert.equal(frag.childNodes[0]._join, 2);
+  assert.equal(frag.childNodes[1].textContent, "\u200dقطار");
+  assert.equal(frag.childNodes[1]._join, 1);
+
+  // 2. `updateRuns` updates synthetic joiners in place and clears them when unjoined.
+  const makeLiveSpan = (text, join) => {
+    const node = { nodeType: 3, data: ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : ""), nextSibling: null };
+    return {
+      className: "nsh-run nsh-rtl",
+      style: {},
+      firstChild: node,
+      nextSibling: null,
+      _join: join,
+      classList: { contains: (c) => c === "nsh-run" },
+      remove() {},
+    };
+  };
+  const spans = [makeLiveSpan("ال", 2), makeLiveSpan("قطار", 1)];
+  spans[0].nextSibling = spans[1];
+  const liveEl = {
+    _animation: {},
+    children: spans,
+    childNodes: spans,
+    querySelectorAll: () => spans,
+  };
+  assert.equal(
+    player.updateRuns(
+      liveEl,
+      0,
+      0,
+      [
+        [93, 0, "ا", 0, 0, null, null, null, true],
+        [0, 0, "لقطار", 1, 1, null, null, null, true],
+      ],
+      [null, null],
+      null,
+      null,
+    ),
+    true,
+  );
+  assert.equal(spans[0].firstChild.data, "ا");
+  assert.equal(spans[0]._join, 0);
+  assert.equal(spans[1].firstChild.data, "لقطار");
+  assert.equal(spans[1]._join, 0);
+
+  // 3. `fillRun` with inline links places synthetic U+200D at the outer edges of
+  // edge link elements while interpreting `[from, to]` in clean text coordinates.
+  const runEdgeLinks = globalThis.document.createElement("span");
+  fillRun(
+    runEdgeLinks,
+    "قطار",
+    [[0, 2, 0], [2, 4, 1]],
+    [
+      { node: 20, events: new Set(["onPress"]), presses: true, address: "https://site.test/a" },
+      { node: 21, events: new Set(["onPress"]), presses: true, address: null },
+    ],
+    3,
+  );
+  assert.equal(runEdgeLinks._join, 3);
+  assert.equal(runEdgeLinks.textContent, "\u200dقطار\u200d");
+  assert.equal(runEdgeLinks.childNodes[0].localName, "a");
+  assert.equal(runEdgeLinks.childNodes[0].textContent, "\u200dقط");
+  assert.equal(runEdgeLinks.childNodes[1].localName, "span");
+  assert.equal(runEdgeLinks.childNodes[1].textContent, "ار\u200d");
+
+  const runMidLink = globalThis.document.createElement("span");
+  fillRun(
+    runMidLink,
+    "قطار",
+    [[1, 3, 0]],
+    [{ node: 22, events: new Set(["onPress"]), presses: true, address: "https://site.test/b" }],
+    3,
+  );
+  assert.equal(runMidLink.textContent, "\u200dقطار\u200d");
+  assert.equal(runMidLink.childNodes[0].textContent, "\u200dق");
+  assert.equal(runMidLink.childNodes[1].textContent, "طا");
+  assert.equal(runMidLink.childNodes[2].textContent, "ر\u200d");
+
+  // 4. `selectedText` and `selectionStart` strip synthetic leading/trailing U+200D,
+  // preserve user-authored emoji ZWJs (`👨‍👩‍👧‍👦`), and keep `_copyTexts` aligned.
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const parent = {
+    _copyTexts: [[2, "[icon]", 0, 0]],
+    getBoundingClientRect: () => ({ top: 0, bottom: 24 }),
+  };
+  const copyRuns = [
+    { _run: 0, _start: 0, _join: 2, textContent: "ال\u200d", parentNode: parent },
+    { _run: 1, _start: 3, _join: 3, textContent: "\u200dق\u200d", parentNode: parent },
+    { _run: 2, _start: 4, _join: 1, _after: "\n", textContent: "\u200dطار 👨‍👩‍👧‍👦", parentNode: parent },
+  ];
+  for (const r of copyRuns) r.contains = (node) => node === r;
+  const area = {
+    contains: (node) => node === area || copyRuns.includes(node),
+    querySelectorAll: () => copyRuns,
+    childNodes: copyRuns,
+  };
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+
+  const pos = (node, off) => (node === area ? (off === 0 ? -1 : Infinity) : copyRuns.indexOf(node) * 1000 + off);
+  class Range {
+    setStart(node, offset) { [this.startContainer, this.startOffset] = [node, offset]; }
+    setEnd(node, offset) { [this.endContainer, this.endOffset] = [node, offset]; }
+    intersectsNode(run) {
+      const base = copyRuns.indexOf(run) * 1000;
+      return base <= pos(this.endContainer, this.endOffset)
+        && base + run.textContent.length >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document.createRange = () => new Range();
+  let selRange = new Range();
+  globalThis.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: copyRuns[0], getRangeAt: () => selRange });
+
+  // Full selection strips every synthetic joiner, keeps `[icon]` and keeps all 3 ZWJs in `👨‍👩‍👧‍👦`.
+  selRange.setStart(copyRuns[0], 0);
+  selRange.setEnd(copyRuns[2], copyRuns[2].textContent.length);
+  assert.equal(player.selectedText(area, selRange), "ال[icon]قطار 👨‍👩‍👧‍👦\n");
+  assert.equal(player.selectionStart(area), 0);
+
+  // Partial selection starting at `'ل'` (DOM offset 1 in run 0) and ending after `'ط'`
+  // (DOM offset 2 in run 2, after its leading synthetic U+200D).
+  parent._copyTexts = null;
+  selRange = new Range();
+  selRange.setStart(copyRuns[0], 1);
+  selRange.setEnd(copyRuns[2], 2);
+  assert.equal(player.selectedText(area, selRange), "لقط");
+  assert.equal(player.selectionStart(area), 1);
+
+  // Starting after the leading synthetic U+200D of run 2, it is not counted in the start.
+  selRange = new Range();
+  selRange.setStart(copyRuns[2], 2);
+  selRange.setEnd(copyRuns[2], 4);
+  assert.equal(player.selectedText(area, selRange), "ار");
+  assert.equal(player.selectionStart(area), 4);
+
+  // Ending right before a trailing synthetic U+200D still counts as the end of the run (`_after`).
+  copyRuns[0]._after = " ";
+  selRange = new Range();
+  selRange.setStart(copyRuns[0], 0);
+  selRange.setEnd(copyRuns[0], 2);
+  assert.equal(player.selectedText(area, selRange), "ال ");
+});
+
+test("textDrag and its temporary mending class clear on pointerup, pointercancel, blur, released move and reset", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const savedGetSelection = globalThis.getSelection;
+  const winListeners = new Map();
+  const addWin = (type, fn, opts) => {
+    const list = winListeners.get(type) ?? [];
+    list.push([fn, Boolean(typeof opts === "boolean" ? opts : opts?.capture)]);
+    winListeners.set(type, list);
+  };
+  const removeWin = (type, fn, opts) => {
+    const capture = Boolean(typeof opts === "boolean" ? opts : opts?.capture);
+    const list = winListeners.get(type);
+    if (!list) return;
+    winListeners.set(type, list.filter(([f, c]) => !(f === fn && c === capture)));
+  };
+  const emitWin = (type, event = {}) => {
+    for (const [fn] of [...(winListeners.get(type) ?? [])]) fn(event);
+  };
+  const scrollListeners = () => (winListeners.get("scroll") ?? []).filter(([, c]) => c).length;
+  const makeNode = (classes = [], parent = null) => {
+    const set = new Set(classes);
+    const listeners = [];
+    const node = {
+      parentElement: parent,
+      listeners,
+      classList: {
+        add: (...names) => { for (const n of names) set.add(n); },
+        remove: (...names) => { for (const n of names) set.delete(n); },
+        contains: (name) => set.has(name),
+      },
+      addEventListener: (type, fn) => listeners.push([type, fn]),
+      append() {},
+      querySelector: () => null,
+      closest(sel) {
+        const parts = sel.split(",").map((s) => s.trim());
+        for (let cur = this; cur; cur = cur.parentElement) {
+          for (const p of parts) {
+            if (p.startsWith(".") && cur.classList?.contains(p.slice(1))) return cur;
+          }
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+  const root = makeNode(["nsh-root"]);
+  const textEl = makeNode(["nsh-selectable"], root);
+  const runEl = makeNode(["nsh-run"], textEl);
+  const fieldEl = makeNode(["nsh-field"], root);
+  root.contains = (el) => el === root || el === textEl || el === runEl || el === fieldEl;
+  textEl.querySelector = (sel) => (sel === ":scope > .nsh-run" ? runEl : null);
+
+  let hitEl = textEl;
+  let efpCalls = 0;
+  let caretHit = null;
+  let lastSelection = null;
+  globalThis.window = { addEventListener: addWin, removeEventListener: removeWin };
+  globalThis.document = {
+    addEventListener: () => {},
+    createElement: (tag) => fakeElement(tag),
+    elementFromPoint: () => { efpCalls++; return hitEl; },
+    caretPositionFromPoint: () => caretHit,
+  };
+  const sel = {
+    rangeCount: 1,
+    anchorNode: runEl,
+    anchorOffset: 0,
+    focusNode: runEl,
+    focusOffset: 0,
+    setBaseAndExtent(a, ao, f, fo) {
+      this.anchorNode = a; this.anchorOffset = ao;
+      this.focusNode = f; this.focusOffset = fo;
+      lastSelection = [a, ao, f, fo];
+    },
+  };
+  globalThis.getSelection = () => sel;
+  runEl.contains = (n) => n === runEl;
+  try {
+    const { player } = fakePlayer();
+    player.root = root;
+    player.installFileDrop = () => {};
+    player.pointers = new Map();
+    player.mouseTracked = new Set();
+    player.wheelTracked = new Set();
+    player.views = new Map();
+    player.stop = () => {};
+    player.audioDispose = () => {};
+    player.askBeforeLeaving = () => {};
+    player.watchPageEnd = () => {};
+    player.resetHistory = () => {};
+    let mends = 0;
+    player.mendTextSelection = () => { mends++; return false; };
+
+    player.installInput();
+
+    const startDrag = () => {
+      fire(root, "pointerdown", {
+        type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1,
+        clientX: 10, clientY: 10, target: runEl,
+      });
+      assert.deepEqual(player.textDrag, { from: [10, 10], to: [10, 10], anchor: null });
+      assert.equal(scrollListeners(), 1, "active drag attaches capture scroll listener");
+    };
+
+    // Pressing on an input field does not start a text drag.
+    fire(root, "pointerdown", {
+      type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1,
+      clientX: 5, clientY: 5, target: fieldEl,
+    });
+    assert.equal(player.textDrag, null);
+    assert.equal(scrollListeners(), 0);
+
+    // Moving over blank text background sets .nsh-mending and mends once,
+    // reusing e.target without calling elementFromPoint when e.target is a DOM node;
+    // moving back onto a run removes .nsh-mending.
+    startDrag();
+    efpCalls = 0;
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 300, clientY: 40, target: textEl });
+    assert.equal(efpCalls, 0, "mousemove with DOM target skips elementFromPoint");
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    assert.equal(player._mendingText, textEl);
+    assert.equal(mends, 1);
+
+    // A scroll while pointer stays over blank space mends again; a scroll that
+    // brings a run under the stationary pointer clears .nsh-mending.
+    hitEl = textEl;
+    emitWin("scroll", {});
+    assert.equal(mends, 2);
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    hitEl = runEl;
+    caretHit = { offsetNode: runEl, offset: 4 };
+    runEl.getBoundingClientRect = () => ({ left: 0, top: 20, right: 200, bottom: 46 });
+    emitWin("scroll", {});
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(player._mendingText, null);
+    assert.deepEqual(lastSelection, [runEl, 0, runEl, 4], "exiting mending over a run advances focus to it");
+
+    // Non-mouse pointercancel does not cancel an active mouse textDrag.
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 320, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    emitWin("pointercancel", { type: "pointercancel", pointerType: "touch" });
+    assert.notEqual(player.textDrag, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    assert.equal(scrollListeners(), 1);
+
+    // Mouse pointercancel clears textDrag, .nsh-mending and the scroll listener without mending.
+    const beforeCancelMends = mends;
+    emitWin("pointercancel", { type: "pointercancel", pointerType: "mouse" });
+    assert.equal(player.textDrag, null);
+    assert.equal(player._mendingText, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+    assert.equal(mends, beforeCancelMends);
+
+    // Window blur clears textDrag, .nsh-mending and the scroll listener.
+    startDrag();
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 330, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    emitWin("blur", {});
+    assert.equal(player.textDrag, null);
+    assert.equal(player._mendingText, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+
+    // A move with the primary button no longer held (missed pointerup) clears textDrag.
+    startDrag();
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 340, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    emitWin("pointermove", { type: "pointermove", pointerType: "mouse", buttons: 0, clientX: 350, clientY: 40 });
+    assert.equal(player.textDrag, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+
+    // Reset clears any in-flight textDrag, .nsh-mending and the scroll listener.
+    startDrag();
+    hitEl = textEl;
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 360, clientY: 40 });
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
+    player.reset();
+    assert.equal(player.textDrag, null);
+    assert.equal(player._mendingText, null);
+    assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedGetSelection === undefined) delete globalThis.getSelection;
+    else globalThis.getSelection = savedGetSelection;
+  }
+});
+
+test("dragAnchor caches the initial caret, honors Shift-click, and invalidates on detached or shortened DOM", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  let efpCalls = 0;
+  globalThis.document = { elementFromPoint: () => { efpCalls++; return null; } };
+  try {
+    const { player } = fakePlayer();
+    const textNode = { nodeType: 3, data: "hello world", isConnected: true };
+    const root = { contains: (n) => n === textNode };
+    player.root = root;
+
+    // A cached live text node is returned without re-querying elementFromPoint.
+    const drag = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.deepEqual(player.dragAnchor(drag), [textNode, 5]);
+    assert.equal(efpCalls, 0);
+
+    // Shortening the text node past the cached offset invalidates the cache.
+    textNode.data = "hi";
+    assert.equal(player.dragAnchor(drag), null);
+    assert.equal(drag.anchor, null);
+
+    // Detaching the node (e.g. replaceRuns during a drag) invalidates the cache.
+    textNode.data = "hello world";
+    textNode.isConnected = false;
+    const drag2 = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.equal(player.dragAnchor(drag2), null);
+    assert.equal(drag2.anchor, null);
+
+    // A node removed from this player's root also invalidates the cache.
+    textNode.isConnected = true;
+    player.root = { contains: () => false };
+    const drag3 = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.equal(player.dragAnchor(drag3), null);
+    assert.equal(drag3.anchor, null);
+
+    // Shift+pointerdown in blank space leaves anchor null so existing selection anchor stays intact.
+    const blankEl = {
+      closest: (s) => (s.includes(".nsh-selectable") ? blankEl : null),
+      querySelector: (s) => (s === ":scope > .nsh-run" ? {} : null),
+    };
+    player.root = { contains: (n) => n === blankEl };
+    player.editable = () => true;
+    player.textDragPointer({
+      type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1, shiftKey: true,
+      clientX: 300, clientY: 20, target: blankEl,
+    });
+    assert.equal(player.textDrag.anchor, null);
+    player.clearTextDrag();
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
+test("base and focus view rules initialize outline to 0 solid transparent", () => {
+  assert.match(source, /\.nsh-v \{ [^}]*outline: 0 solid transparent; \}/);
+  assert.match(source, /\.nsh-v:focus \{ outline: 0 solid transparent; \}/);
+});
+
+test("reduced transparency promotes >=40% solid backdrop fills on style updates and media-query changes", () => {
+  assert.match(
+    source,
+    /@media \(prefers-reduced-transparency: reduce\) \{\s*\.nsh-solid \{ -webkit-backdrop-filter: none !important; backdrop-filter: none !important;\s*background-color: var\(--nsh-solid\) !important; \}\s*\}/,
+  );
+  const { player } = fakePlayer();
+  player.reducedTransparency = false;
+  const makeView = () => {
+    const names = new Set();
+    const props = new Map();
+    return {
+      _animation: {},
+      names,
+      props,
+      style: {
+        setProperty: (k, v) => props.set(k, v),
+        removeProperty: (k) => props.delete(k),
+      },
+      classList: {
+        add: (n) => names.add(n),
+        remove: (n) => names.delete(n),
+        contains: (n) => names.has(n),
+        toggle: (n, on) => (on ? names.add(n) : names.delete(n)),
+      },
+    };
+  };
+  const rules = {
+    "nsh-t-white60": { backdropFilter: "blur(12px)", backgroundColor: "rgba(255, 255, 255, 0.6)" },
+    "nsh-t-black40": { backdropFilter: "blur(12px)", backgroundColor: "rgba(0, 0, 0, 0.4)" },
+    "nsh-t-opaque": { webkitBackdropFilter: "blur(8px)", backgroundColor: "rgb(24, 24, 27)" },
+    "nsh-t-faint": { backdropFilter: "blur(12px)", backgroundColor: "rgba(255, 255, 255, 0.12)" },
+    "nsh-t-nofill": { backdropFilter: "blur(12px)", backgroundColor: "" },
+    "nsh-t-grad": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      backgroundImage: "linear-gradient(rgb(255, 255, 255), rgb(0, 0, 0))",
+    },
+    "nsh-t-mask": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      maskImage: "linear-gradient(black, transparent)",
+    },
+    "nsh-t-wmask": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      webkitMaskImage: "linear-gradient(black, transparent)",
+    },
+    "nsh-t-clip": {
+      backdropFilter: "blur(12px)",
+      backgroundColor: "rgba(255, 255, 255, 0.6)",
+      backgroundClip: "text",
+    },
+    "nsh-t-plain": { backgroundColor: "rgba(255, 255, 255, 0.6)" },
+  };
+  for (const [name, style] of Object.entries(rules)) CLASSES.rules.set(name, { style });
+
+  // Stub minimal globals for installEnvironment() to verify the media-query change listener.
+  const queries = new Map();
+  const prevMatchMedia = globalThis.matchMedia;
+  const prevAddEvent = globalThis.addEventListener;
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevMutationObserver = globalThis.MutationObserver;
+  const prevVisualViewport = globalThis.visualViewport;
+  const prevDevicePixelRatio = globalThis.devicePixelRatio;
+  globalThis.matchMedia = (q) => {
+    const listeners = [];
+    const mq = {
+      matches: false,
+      addEventListener: (type, fn) => { if (type === "change") listeners.push(fn); },
+      fire: (matches) => {
+        mq.matches = matches;
+        for (const fn of listeners) fn({ matches });
+      },
+    };
+    queries.set(q, mq);
+    return mq;
+  };
+  globalThis.addEventListener = () => {};
+  globalThis.window = { addEventListener: () => {} };
+  globalThis.document = {
+    documentElement: {},
+    body: { append() {} },
+    addEventListener: () => {},
+    createElement: () => ({ className: "" }),
+  };
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.visualViewport = null;
+  globalThis.devicePixelRatio = 1;
+  player.watchPageCache = () => {};
+  player.watchPartRetries = () => {};
+
+  try {
+    player.installEnvironment();
+    const rtQuery = queries.get("(prefers-reduced-transparency: reduce)");
+    assert.ok(rtQuery, "installEnvironment subscribes to prefers-reduced-transparency");
+    assert.equal(player.reducedTransparency, false);
+
+    const names = Object.keys(rules);
+    const els = new Map();
+    player.views = new Map();
+    names.forEach((cls, i) => {
+      const id = i + 1;
+      const el = makeView();
+      els.set(cls, el);
+      player.views.set(id, el);
+      player.op_s([, id, cls, null, null, null]);
+    });
+
+    // Setting off: no view gets nsh-solid or --nsh-solid.
+    for (const el of els.values()) {
+      assert.equal(el.names.has("nsh-solid"), false);
+      assert.equal(el.props.has("--nsh-solid"), false);
+    }
+
+    // Setting turns on while running: eligible views update in place.
+    rtQuery.fire(true);
+    assert.equal(player.reducedTransparency, true);
+    assert.equal(els.get("nsh-t-white60").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-white60").props.get("--nsh-solid"), "rgb(255, 255, 255)");
+    assert.equal(els.get("nsh-t-black40").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-black40").props.get("--nsh-solid"), "rgb(0, 0, 0)");
+    assert.equal(els.get("nsh-t-opaque").names.has("nsh-solid"), true);
+    assert.equal(els.get("nsh-t-opaque").props.get("--nsh-solid"), "rgb(24, 24, 27)");
+    for (const cls of ["nsh-t-faint", "nsh-t-nofill", "nsh-t-grad", "nsh-t-mask", "nsh-t-wmask", "nsh-t-clip", "nsh-t-plain"]) {
+      assert.equal(els.get(cls).names.has("nsh-solid"), false, cls);
+      assert.equal(els.get(cls).props.has("--nsh-solid"), false, cls);
+    }
+
+    // Dynamic style updates while setting is on toggle nsh-solid and update --nsh-solid.
+    const dynamic = els.get("nsh-t-white60");
+    player.op_s([, 1, "nsh-t-black40", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), true);
+    assert.equal(dynamic.props.get("--nsh-solid"), "rgb(0, 0, 0)");
+    player.op_s([, 1, "nsh-t-faint", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), false);
+    assert.equal(dynamic.props.has("--nsh-solid"), false);
+    player.op_s([, 1, "nsh-t-white60", null, null, null]);
+    assert.equal(dynamic.names.has("nsh-solid"), true);
+    assert.equal(dynamic.props.get("--nsh-solid"), "rgb(255, 255, 255)");
+
+    // Setting turns off while running: all solid marks and custom properties clear.
+    rtQuery.fire(false);
+    assert.equal(player.reducedTransparency, false);
+    for (const el of els.values()) {
+      assert.equal(el.names.has("nsh-solid"), false);
+      assert.equal(el.props.has("--nsh-solid"), false);
+    }
+  } finally {
+    globalThis.matchMedia = prevMatchMedia;
+    globalThis.addEventListener = prevAddEvent;
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+    globalThis.MutationObserver = prevMutationObserver;
+    globalThis.visualViewport = prevVisualViewport;
+    globalThis.devicePixelRatio = prevDevicePixelRatio;
+    for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
+  }
 });

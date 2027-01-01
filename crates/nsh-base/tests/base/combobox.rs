@@ -14,7 +14,8 @@ use std::{
 
 use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox};
 use nsh_core::{
-    AccessibilityRole, Command, MountItem, NodeId, Size, ViewProps,
+    AccessibilityRole, Command, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size,
+    ViewProps,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -61,6 +62,8 @@ struct HarnessProps {
     empty_items: bool,
     /// Custom items; defaults to [`tags`].
     items: Option<Vec<SelectItem>>,
+    /// A 40-point `header` that says `Choose tags`.
+    header: bool,
 }
 
 fn props() -> HarnessProps {
@@ -82,6 +85,7 @@ fn props() -> HarnessProps {
         loading: false,
         empty_items: false,
         items: None,
+        header: false,
     }
 }
 
@@ -202,6 +206,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
+    }
+    if props.header {
+        el = el.header(
+            view()
+                .test_id("header")
+                .h(px(40.0))
+                .child(text("Choose tags")),
+        );
     }
     if controlled_open {
         el = el.open(move || Some(open.get()));
@@ -496,6 +508,68 @@ fn the_query_is_the_apps_when_it_sets_one() {
     assert_eq!(app.screen().count("role:option").unwrap(), 2);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct AnsweredLaterProps {
+    multiple: bool,
+}
+
+/// A combobox whose app answers what the user typed on a key: F7 makes it
+/// the query, F8 sets the query it has again.
+#[component]
+fn AnsweredLater(props: AnsweredLaterProps) -> impl IntoElement {
+    let query = signal(SharedString::default());
+    let heard = signal(SharedString::default());
+    on_key("f7", move |_| query.set(heard.get_untracked()));
+    on_key("f8", move |_| query.set(query.get_untracked()));
+    combobox()
+        .items(tags())
+        .multiple(props.multiple)
+        .query(move || Some(query.get()))
+        .on_query_change(move |q: &SharedString| heard.set(q.clone()))
+        .input_test_id("tags-input")
+        .trigger_button(text("Pick"))
+        .w(px(200.0))
+}
+
+#[test]
+fn the_input_keeps_what_was_typed_until_the_app_sets_the_query() {
+    fn shows(app: &mut Headless, text: &str) {
+        app.wait_until(
+            &format!("the input showing `{text}`"),
+            Duration::from_secs(5),
+            |s| s.input_field_text("id:tags-input") == Ok(Some(text)),
+        )
+        .unwrap();
+    }
+    for multiple in [false, true] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<AnsweredLater>(
+                move || AnsweredLaterProps { multiple },
+            ))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // The first letter, which opens the list, and those after it.
+        for (typed, text) in [("r", "r"), ("u", "ru"), ("x", "rux")] {
+            app.type_text("id:tags-input", typed).unwrap();
+            app.wait(Duration::from_millis(50)).unwrap();
+            shows(&mut app, text);
+        }
+        app.press_key("f7").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        shows(&mut app, "rux");
+        app.type_text("id:tags-input", "y").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        shows(&mut app, "ruxy");
+        // The query it had, set again: the letter is not taken.
+        app.press_key("f8").unwrap();
+        shows(&mut app, "rux");
+    }
+}
+
 #[test]
 fn each_opening_starts_from_the_default_query() {
     let mut app = start(HarnessProps {
@@ -520,6 +594,36 @@ fn the_footer_shows_below_the_rows() {
     assert!(!app.shows("Done"));
     app.open_list();
     app.see("Done");
+}
+
+/// The header is the popup's or sheet's first child, outside the rows'
+/// scroll view, and stays while choices toggle.
+#[test]
+fn the_header_shows_above_the_rows() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = start_on(
+            os,
+            idiom,
+            HarnessProps {
+                header: true,
+                ..multiple()
+            },
+        );
+        assert!(!app.shows("Choose tags"));
+        app.open_list();
+        app.see("Choose tags");
+        app.wait(Duration::from_millis(400)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let bounds = |selector: &str| {
+            let id = app.screen().id(selector).unwrap();
+            nodes.iter().find(|n| n.id == id).unwrap().bounds
+        };
+        let (header, list) = (bounds("id:header"), bounds("role:listbox"));
+        assert_eq!(header.bottom(), list.origin.y, "{os:?}");
+        app.press("role:option[Rust]").unwrap();
+        app.see("Choose tags");
+        app.see_row("Rust ✓");
+    }
 }
 
 #[test]
@@ -917,6 +1021,147 @@ fn its_help_line_is_read_on_the_input() {
     );
     // The input takes the focus: the combobox around it is not described.
     assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
+}
+
+#[test]
+fn a_text_composed_over_the_selected_title_is_the_whole_query() {
+    // macOS and Windows report a composition's carets as it goes and its
+    // text once it is committed.
+    let mut app = start_on(
+        Os::MacOs,
+        Idiom::Desktop,
+        HarnessProps {
+            value: vec!["rust".into()],
+            ..props()
+        },
+    );
+    let input = app.screen().id("role:combobox").unwrap();
+    let caret = |start: u32, end: u32| {
+        let at = |n: u32| PayloadValue::Number(n.into());
+        (
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![("start", at(start)), ("end", at(end))]),
+        )
+    };
+    let compose = |text: &str| {
+        (
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(!text.is_empty())),
+                ("text", PayloadValue::Str(text.into())),
+            ]),
+        )
+    };
+    let change = EventPayload::Text {
+        text: "Rusty".into(),
+        count: 1,
+    };
+    for (kind, payload) in [
+        caret(0, 4),
+        compose("r"),
+        caret(1, 1),
+        compose("rust"),
+        caret(4, 4),
+        (EventKind::ChangeText, change),
+        compose(""),
+        caret(5, 5),
+    ] {
+        app.engine().control().dispatch_event(input, kind, payload);
+    }
+    app.log_ends("query:Rusty");
+}
+
+/// The query after an edit of the input, which shows the chosen title
+/// `Rust`, to `text`: `before` is the selection it reported (none where it
+/// reports nothing), and the caret after the edit is reported before the
+/// text (macOS) or after it.
+fn query_after(before: Option<(u32, u32)>, text: &str, caret_first: bool) -> String {
+    let mut app = start(HarnessProps {
+        value: vec!["rust".into()],
+        ..props()
+    });
+    let input = app.screen().id("role:combobox").unwrap();
+    let send = |app: &mut App, kind, payload| {
+        app.engine().control().dispatch_event(input, kind, payload);
+    };
+    let selection = |(start, end): (u32, u32)| {
+        let at = |n: u32| PayloadValue::Number(n.into());
+        EventPayload::Map(vec![("start", at(start)), ("end", at(end))])
+    };
+    if let Some(range) = before {
+        send(&mut app, EventKind::SelectionChange, selection(range));
+    }
+    let caret = selection((text.len() as u32, text.len() as u32));
+    let change = EventPayload::Text {
+        text: text.into(),
+        count: 1,
+    };
+    let mut events = vec![
+        (EventKind::ChangeText, change),
+        (EventKind::SelectionChange, caret),
+    ];
+    if caret_first {
+        events.reverse();
+    }
+    for (kind, payload) in events {
+        send(&mut app, kind, payload);
+    }
+    app.wait_until("the query", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.contains("query:"))
+    })
+    .unwrap();
+    let log = app.log();
+    log.rsplit("query:").next().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_text_over_the_selected_title_is_the_whole_query() {
+    for caret_first in [false, true] {
+        let query = |before, text| query_after(before, text, caret_first);
+        // All of the title selected, as the focus leaves it, or its end.
+        assert_eq!(query(Some((0, 4)), "Rusty"), "Rusty");
+        assert_eq!(query(Some((3, 4)), "Rusty"), "Rusty");
+        // Typed after the title, it replaces it.
+        assert_eq!(query(Some((4, 4)), "Rusty"), "y");
+        assert_eq!(query(None, "Rusty"), "y");
+    }
+}
+
+/// A platform may report no caret for a title a choice puts in the input:
+/// the selection reported in the one before is not in it.
+#[test]
+fn a_text_typed_after_a_title_chosen_again_replaces_it() {
+    let mut app = start(HarnessProps {
+        value: vec!["rust".into()],
+        ..props()
+    });
+    let input = app.screen().id("role:combobox").unwrap();
+    let selection = EventPayload::Map(vec![
+        ("start", PayloadValue::Number(0.0)),
+        ("end", PayloadValue::Number(4.0)),
+    ]);
+    app.engine()
+        .control()
+        .dispatch_event(input, EventKind::SelectionChange, selection);
+    for title in ["Ruby", "Rust"] {
+        app.press("text:Pick").unwrap();
+        app.press(&format!("role:option[{title}]")).unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    let change = EventPayload::Text {
+        text: "Rusty".into(),
+        count: 1,
+    };
+    app.engine()
+        .control()
+        .dispatch_event(input, EventKind::ChangeText, change);
+    app.wait_until("the query", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.contains("query:"))
+    })
+    .unwrap();
+    let log = app.log();
+    let query = log.rsplit("query:").next().unwrap_or_default();
+    assert!(query == "y" || query.starts_with("y "), "the log: {log}");
 }
 
 #[test]
@@ -1789,6 +2034,9 @@ fn DynamicComboboxWidthHarness() -> impl IntoElement {
             .w(px(80.0))
             .h(px(30.0))
             .popup_class("p-1 border")
+            .header(text(
+                "A header longer than the widest of the titles in the list below",
+            ))
             .empty(text(
                 "No model of this name was found in the whole catalog of models",
             ))
@@ -1858,6 +2106,19 @@ fn filtering_keeps_the_popup_width_and_replacing_items_resizes_it() {
             && footer.size.width < wide
             && footer.size.height > px(30.0),
         "the footer wraps in the popup's width: {footer:?} in {wide:?}"
+    );
+    // So does the header's: it does not widen the popup either.
+    let header = app
+        .screen()
+        .layout("text:A header longer than the widest of the titles in the list below")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        header.size.width > wide - px(30.0)
+            && header.size.width < wide
+            && header.size.height > px(30.0),
+        "the header wraps in the popup's width: {header:?} in {wide:?}"
     );
 
     // Filtering down to "Zig", then to nothing: the popup does not jump

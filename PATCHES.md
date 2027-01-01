@@ -1,25 +1,30 @@
 # Our patches on nsh
 
-Base: upstream `v0.11.0` (`02c8f4fba`). The product
-(`ShareX/ShareX-Canary`) builds branch `fork/v0.11.0` of `ShareX/nsh` at the pinned commit.
-Check this list against the branch: `git log --no-merges v0.11.0..HEAD`.
+Base: upstream `v0.12.0` (`dd89ccc7a`). Products pin exact commits on branch `fork/v0.12.0` of `ShareX/nsh`.
+(Earlier `fork/v0.11.x` branches stay intact for products that have not upgraded.)
+The `v0.11.0` line of this fork ended at `e8f397dee`. It was joined to this branch with a merge that
+keeps this branch's files (`git merge -s ours`), so `sharex` moves forward without a force push.
+Check this list against the branch: `git log --no-merges HEAD ^v0.12.0 ^e8f397dee`.
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | fc52c83c8, 9d019908a, 5caa3f9e0, 4ab1503ed | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
+| 1 | `nsh-platform-linux` (Wayland) | A full-screen window above the dock was an ordinary `xdg_toplevel`: under panels and docks, no exclusive keyboard, one monitor of the compositor's choosing. | ShareX-Lite SXLIP003 (region capture overlay on Hyprland) | 889f31ec3, 1f36b0068, 75f490892, dbc713a3d, style f327c6e59 | not proposed: Linux/Wayland-only and links a C library behind a cargo feature, which CONTRIBUTING.md excludes ("features only some platforms can support") |
 | 2 | `nsh-core`, all platform crates | `desktop::Key` had no Print Screen, so a shortcut on it could not be parsed or given a portal trigger, and a global shortcut on Print never registered. | ShareX-Lite hotkeys | dropped on `v0.10.1` | Merged upstream as 03f4289ec (https://github.com/longbridge/nsh/pull/6280, 16 Dec 2026), included in `v0.10.1`. |
-| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | c95b9742c, 23b4ba8be | not proposed: Hyprland-specific glue over its IPC socket |
-| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | b385e8be5, style dda19f09f | not proposed yet (see Details: why no PR was opened) |
+| 3 | `nsh-platform-linux` (Hyprland) | `xdg-desktop-portal-hyprland` takes `BindShortcuts` but binds no key: Hyprland fires a portal shortcut only for a key bound to its `global` dispatcher in the config. | ShareX-Lite hotkeys | 3d84649eb, 6e438e317 | not proposed: Hyprland-specific glue over its IPC socket |
+| 4 | `nsh-core`, linux/macos/windows canvas | `Painter::draw_image` took only a URI, so a canvas could not composite an in-memory `ImageSrc::rgba`: its key reached the loader without the bytes. | ShareX-Lite region magnifier | 0a5d2dc5e, style 8323a597c | not proposed yet (see Details: why no PR was opened) |
 | 5 | `Cargo.toml`, `nsh-gpu` | `wasm-bindgen = "=0.2.129"` conflicted with `russh-sftp 4.0.0` (`wasm-bindgen-futures ^0.4.80` -> `=0.2.130`) in `ShareX-Canary`. | ShareX-Canary#2009 | dropped on `v0.11.0` | Upstream relaxed `wasm-bindgen` to `"0.2.129"` in `v0.11.0`. |
-| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | a3f4b9781 | not proposed yet: X11 runtime `dlopen` (`libX11.so.6`) EWMH `_NET_WM_STATE_ABOVE`; Wayland `xdg-shell` has no normal-window always-on-top protocol |
-| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | 404567167, ba612172e | not proposed: Hyprland-specific IPC, like #3 |
-| 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | 5f339de02 | not proposed yet |
-| 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 2dedb2e6c | not proposed yet |
-| 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | 9343226cf | not proposed yet |
-| 11 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | `TrayClickEvent` did not say which click it was, and only primary clicks were reported, so an app's middle and double click actions could not run. | ShareX-Canary#2103 | 2288b6640 | not proposed yet |
-| 12 | `nsh-core`, `nsh-engine`, `nsh-testing`, `nsh-platform-linux`, `nsh-platform-windows`, `nsh-platform-macos` | An app could not tell whether the desktop has a tray, so on one without it a hidden app had no icon and no window. | ShareX-Canary tray status | 1ed50fb2b, 2e2b38083 | not proposed: a feature, proposing it needs Mike's yes |
+| 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | dropped on `v0.12.0` | Upstream added X11 `_NET_WM_STATE` hints for `level` in `v0.12.0` (`x11.rs`, 704a97893, https://github.com/longbridge/nsh/pull/7502). |
+| 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | f1e311584, bf66baf48, style f327c6e59 | not proposed: Hyprland-specific IPC, like #3 |
+| 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | dropped on `v0.11.1` | Fixed upstream in `v0.11.1` (#7524), present in `v0.12.0`: `window.nsh-transparent {root_class} { background: none; }` with test `a_transparent_window_has_no_ground`. |
+| 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 64dcb2ba1, ba3d72982 | not proposed yet |
+| 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | a89516559, style 02da100ee | not proposed yet |
+| 11 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | `TrayClickEvent` did not say which click it was, and only primary clicks were reported, so an app's middle and double click actions could not run. | ShareX-Canary#2103 | 66237f119, d3aed83b0, style f327c6e59 | not proposed yet |
+| 12 | `nsh-core`, `nsh-engine`, `nsh-testing`, `nsh-platform-linux`, `nsh-platform-windows`, `nsh-platform-macos` | An app could not tell whether the desktop has a tray, so on one without it a hidden app had no icon and no window. | ShareX-Canary tray status | 07615b51c, 59bf2d2e1 | not proposed: a feature, proposing it needs Mike's yes |
+| 13 | `nsh-platform-linux` (test only) | `v0.12.0` changed `ViewProps::tab_after` to `Option<TabAfter>` and left a `key_focus.rs` test passing a node id, so the crate's unit tests did not compile. | none (found replaying onto `v0.12.0`) | d4e4cbbc1 | Fixed on upstream `main` after `v0.12.0` (048652ea4, https://github.com/longbridge/nsh/pull/9122). Drop on the next upgrade. |
+| 14 | `nsh-base` (test only) | `code_given_another_language_takes_its_colors` read the old language's colors before the new ones had come, so it failed in an unoptimized build. | none (found replaying onto `v0.12.0`) | 71a3891ad | Fixed on upstream `main` after `v0.12.0` (6f26485d9, https://github.com/longbridge/nsh/pull/9099). Drop on the next upgrade. |
+| 15 | `nsh-engine` (test only) | `a_calendars_range_waits_for_its_matcher` opened on the month of the day it ran on, so it failed from January 1, 2027. | none (found replaying onto `v0.12.0`) | 7fb9b4563 | Fixed on upstream `main` after `v0.12.0` (73a3a4435, https://github.com/longbridge/nsh/pull/9534). Drop on the next upgrade. |
 
-Version suffix: `0.11.0+sharex.4`.
+Version suffix: `0.12.0+sharex.1`.
 
 ## Details
 
@@ -40,7 +45,8 @@ was. Files: new `src/layer.rs`, `build.rs`; marked edits in `window.rs`, `lib.rs
 product (see its report); not checked on Sway/KDE.
 Fixes after runtime testing on Hyprland: a cover must stay resizable and have no
 fixed size request, or GTK pins it to 200x200 instead of letting the compositor size it
-(`layer::cover`, `is_cover`, `apply`, `size_request`). Verified on Hyprland 0.57.2 (one
+(`layer::cover`, `is_cover`, `apply`, `fixed_request`; on `v0.12.0` the guard moved to
+`fixed_request`, so every upstream caller skips a cover). Verified on Hyprland 0.57.2 (one
 monitor, scale 1.25): the surface is on the overlay layer at the full 3072x1728, above
 the bar. Multi-monitor placement (`gtk_layer_set_monitor`) is not verified on real
 hardware.
@@ -54,7 +60,7 @@ could not name a trigger. Adds the variant, names `print`/`printscreen`/`prtsc`,
 GTK/portal keysym `Print`, Windows `VK_SNAPSHOT`, macOS F13 (key code 105) and
 `NSPrintScreenFunctionKey`, GPUI chrome. Tests: `desktop::tests` (parse, label),
 `global_shortcut::tests::print_screen_has_a_trigger_the_portal_binds`.
-Windows, macOS and GPUI edits are not compiled on Linux.
+The workspace build on Linux does not compile the Windows, macOS and GPUI edits (see "Checks" below).
 
 ### 3. Hyprland `global` binds for portal shortcuts
 
@@ -99,21 +105,10 @@ Watch on upgrade: `CanvasImage` literals and the canvas `set` of each backend (`
 
 ### 6. Always-on-top (`WindowLevel`) on Linux/X11
 
-Before: GTK 4 removed `gtk_window_set_keep_above`, so `window.rs` `apply()` ignored
-`diff.level` for every non-layer-shell window. Always-on-top (`WindowLevel::Floating`)
-was a no-op on Linux.
-Now: new `src/level.rs` marks `Floating`, `AboveDock`, and `ScreenSaver` with
-`nsh-always-on-top`, hooks `connect_map` once per window, and on `GdkX11Display`
-(X11 and Xwayland) sends EWMH `_NET_WM_STATE` (`ADD` / `REMOVE` `_NET_WM_STATE_ABOVE`)
-to the root window via runtime-resolved `libX11.so.6` and GDK X11 helpers (no new
-Cargo dependencies). Wayland `xdg-shell` offers no protocol for normal movable windows
-to request always-on-top, so Wayland remains a clean no-op (full-screen `aboveDock`
-covers remain handled by patch #1).
-Files: new `src/level.rs`; marked edits in `lib.rs`, `window.rs`.
-Tests: `level::tests::floating_above_dock_and_screensaver_request_above`,
-`level::tests::ewmh_client_message_matches_spec_and_xevent_size`. Runtime X11 window
-stacking was not exercised in this headless run.
-Watch on upgrade: `window.rs` `apply()` (`FORK PATCH: #6`).
+Dropped on `v0.12.0`: upstream's `x11::apply_window_hints` sets `_NET_WM_STATE_ABOVE`
+for `Floating`, `AboveDock` and `ScreenSaver` on realize, map and level change
+(704a97893, #7502), so `level.rs` is gone. Wayland is still a no-op, apart from the
+layer-shell covers of patch #1.
 
 ### 7. Hyprland window focus after tray menu clicks
 
@@ -134,15 +129,11 @@ filters, malformed replies and addresses, and the no-op without a Hyprland
 instance.
 Watch on upgrade: `window.rs` and `lib.rs` (`FORK PATCH: #7`).
 
-## 8. Transparent windows stay transparent (Linux)
+### 8. Transparent windows stay transparent (Linux)
 
-The menus' style sheet paints the theme background on every root
-(`.nsh-dark`, `.nsh-light`). It is added after the system sheet at the same GTK
-priority, so it overrode the system sheet's `window.nsh-transparent` rule: a
-transparent window, such as a screen-recording frame over the desktop, was
-painted solid. `menu_style::css` now clears the root's background again inside
-`window.nsh-transparent`.
-Watch on upgrade: `menu_style.rs`.
+Dropped on `v0.11.1`: upstream fixed this in #7524 with
+`window.nsh-transparent {root_class} { background: none; }` and the test
+`menu_style::tests::a_transparent_window_has_no_ground`.
 
 ### 9. `Key::Pause` and `Key::ScrollLock`
 
@@ -155,10 +146,11 @@ from `Shortcut::keystroke()`. Wires Windows (`VK_PAUSE` `0x13`, `VK_SCROLL`
 `0x91`, and `VK_CANCEL` `0x03` when `ctrl` is held with `Key::Pause`), Linux
 (`Pause`, `Scroll_Lock`), macOS (`NSPauseFunctionKey` `0xF730` / F15 key code
 113, `NSScrollLockFunctionKey` `0xF72F` / F14 key code 107), and GPUI chrome.
+The iPad main menu (new in `v0.12.0`) shows no shortcut for either.
 Tests: `desktop::tests::shortcuts_parse`, Linux
 `global_shortcut::tests::pause_and_scroll_lock_have_triggers_the_portal_binds`,
 Windows `global_shortcut::tests::pause_and_scroll_lock_map_to_virtual_keys`.
-Windows and macOS edits are not compiled on Linux.
+The Windows and macOS edits compile on `v0.12.0` but were not run.
 Watch on upgrade: `Key` matches in `desktop.rs` and platform `chrome.rs` /
 `global_shortcut.rs` (`FORK PATCH: #9`).
 
@@ -178,7 +170,7 @@ report concrete error messages (including `ERROR_HOTKEY_ALREADY_REGISTERED` /
 Tests: `element::desktop::tests::register_global_shortcut_result_reports_parse_and_platform_errors`,
 `core::tests::rust_menus::rust_global_shortcut_result_reports_platform_outcome`,
 Windows `global_shortcut::tests::already_registered_error_has_clear_message`.
-Windows edits are not compiled on Linux.
+The Windows edits compile on `v0.12.0` but were not run.
 Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
 `core/components.rs`, platform `global_shortcut.rs` (`FORK PATCH: #10`).
 
@@ -192,7 +184,8 @@ and `Tray::on_other_click` receives the middle and double clicks, so `on_click`
 behaves as before. The platform sends `"kind"` in the `EventKind::Menu` payload.
 Windows reports both (`WM_MBUTTONUP`, `WM_LBUTTONDBLCLK`; a double click still
 reports a primary click before and after, which the app separates). Linux reports
-a middle click where the panel calls `SecondaryActivate`; macOS reports neither.
+a middle click where the panel calls `SecondaryActivate` (with the icon bounds upstream
+reports on X11); macOS reports neither.
 Rust only: the TS `Tray` has no `onOtherClick`.
 Tests: `core::tests::rust_menus` (the tray click test).
 Watch on upgrade: `element/desktop.rs`, `element/menus.rs`,
@@ -212,9 +205,56 @@ Known limit: a watcher whose panel draws no icons still counts as `Available`.
 The GPUI, mobile and web hosts stay `Unknown`.
 Tests: `tray::tests::a_missing_watcher_counts_only_once_it_has_lasted`,
 `tray::tests::no_session_bus_counts_as_no_tray`,
-`nsh-testing/tests/tray_status.rs`. Windows and macOS edits are not compiled on Linux.
+`nsh-testing/tests/tray_status.rs`. The Windows and macOS edits compile on `v0.12.0`
+but were not run.
 Watch on upgrade: `element/ambient.rs`, `element/desktop.rs`, `nsh-engine` messages,
 platform `surface.rs`, Linux `tray.rs` (`FORK PATCH: #12`).
+
+### 13. `key_focus` test builds against `TabAfter`
+
+Backport of upstream 048652ea4 (Honsun Zhu): the test wraps the id in
+`nsh_core::TabAfter::View`. No marker comment, so the file matches upstream `main`
+at that line and the next upgrade drops the commit.
+
+### 14. Code highlight test waits for the new colors
+
+Backport of upstream 6f26485d9 (Jason Lee). Test only: it waits, up to the same 5 s,
+for the colors expected of the new language. No marker comment, so the file matches
+that upstream commit and the next upgrade drops ours.
+
+### 15. Calendar range test pins its month
+
+Backport of upstream 73a3a4435 (Jason Lee). Test only: the calendar opens on December
+2026 whatever the day. No marker comment, and the next upgrade drops the commit.
+
+## Checks on `v0.12.0`
+
+Linux, 1 January 2027: `cargo test --workspace` has no failure that plain `v0.12.0`
+does not have. Two things about the machine decide some tests, with and without our
+patches:
+
+- `nsh-platform-linux` `native::tests::a_seek_before_the_load_*` (two tests) need the
+  GStreamer "good" plug-ins (`wavparse`, `autoaudiosink`): package `gst-plugins-good` on
+  Arch, `gstreamer1.0-plugins-good` on Debian and Ubuntu. Without it they fail with
+  "missing a plug-in"; with it they pass.
+- `window::tests::opened_windows_only_report_their_own_layout_size` needs a screen taller
+  than 520 px. Where `xvfb-run` starts at 640x480, pass `-s '-screen 0 1280x1024x24'`.
+
+Two more things to know:
+
+- `nsh-cli` `a_cli_without_runtimes_says_to_install_a_release` makes a hard link from the
+  binary to Cargo's temporary folder, so the checkout and the build output must be reached
+  through the same mount. Do not commit during a run either: the CLI then warns about its
+  own commit and `coverage_rejects_*` fails.
+- `image::tests::loading_lists_the_shown_images_still_loading` loads over HTTP, so it fails
+  in a build without the feature `net`, upstream's too.
+
+Windows (`cargo xwin check --target x86_64-pc-windows-msvc --all-targets`), macOS 26.7
+(`cargo check --all-targets` on x86_64) and the GPUI workspace compile. None of them was run.
+iOS and Android compile from Linux without the default features, whose `ring` needs each platform's
+C toolchain: `cargo check -p nsh-platform-ios --no-default-features --all-targets --target
+aarch64-apple-ios-sim`, and `nsh-platform-android` with `aarch64-linux-android`. Repeat both on an
+upgrade: the workspace build does not see a new `match` over `Key` there. Web was not compiled.
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 

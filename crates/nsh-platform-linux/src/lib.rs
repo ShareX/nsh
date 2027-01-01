@@ -23,6 +23,7 @@ mod app;
 mod audio;
 mod canvas;
 mod chrome;
+mod composite;
 mod decor;
 mod desktop_file;
 #[cfg(feature = "dev")]
@@ -42,7 +43,6 @@ mod key_focus;
 mod keyboard;
 mod keymap;
 mod layer; // FORK PATCH: #1
-mod level; // FORK PATCH: #6
 mod links;
 mod login_item;
 mod media_session;
@@ -52,6 +52,7 @@ mod native;
 mod navigation;
 mod notifications;
 mod popup;
+mod popup_present;
 mod presenting;
 mod quit_request;
 mod scroll;
@@ -74,6 +75,7 @@ mod transition;
 mod tray;
 mod view;
 mod window;
+mod x11;
 #[cfg(feature = "dev")]
 mod xtest;
 

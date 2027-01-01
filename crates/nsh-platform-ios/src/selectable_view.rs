@@ -90,6 +90,8 @@ struct Entry {
     text: std::sync::Arc<AttributedText>,
     /// The content box, in the area's coordinates.
     frame: Bounds<Points>,
+    /// The selection hit box, in the area's coordinates.
+    hit_frame: Bounds<Points>,
     /// It continues the text before it (`ViewProps::continues_text`).
     continues: bool,
     /// The list marker beside it (`selection::marker_of`).
@@ -134,6 +136,10 @@ impl SelectionTexts for AreaTexts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.entries[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.entries[i].hit_frame
     }
 
     fn offset_at(&self, i: usize, at: Point<Points>) -> u32 {
@@ -222,6 +228,22 @@ impl AreaTexts {
                         *chrome = Some((content.text.to_string(), frame));
                         continue;
                     }
+                    let (ml, mr) = text.selection_margins();
+                    let hit_frame = if ml == Points::ZERO && mr == Points::ZERO {
+                        frame
+                    } else {
+                        let left = f64::from(ml.0.max(0.0));
+                        let right = f64::from(mr.0.max(0.0));
+                        let hit_rect = CGRect::new(
+                            CGPoint::new(rect.origin.x - left, rect.origin.y),
+                            CGSize::new(rect.size.width + left + right, rect.size.height),
+                        );
+                        let hr = text.convertRect_toView(hit_rect, Some(area));
+                        bounds(
+                            pt(hr.origin),
+                            size(px(hr.size.width as f32), px(hr.size.height as f32)),
+                        )
+                    };
                     out.push(Entry {
                         continues: text.continues_text(),
                         line: text.document_line(),
@@ -229,6 +251,7 @@ impl AreaTexts {
                         marker: marker_of(chrome.take().as_ref(), frame),
                         text: content,
                         frame,
+                        hit_frame,
                     });
                 } else {
                     walk(&child, area, out, chrome);
@@ -429,6 +452,12 @@ pub(crate) struct AreaIvars {
 }
 
 define_class!(
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    pub(crate) struct SelectionHandle;
+);
+
+define_class!(
     /// The selection of one area: its model, gestures, handles and menu,
     /// and the responder its Copy and Select All go to.
     #[unsafe(super(UIView, UIResponder, NSObject))]
@@ -440,6 +469,13 @@ define_class!(
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
             true
+        }
+
+        /// It edits no text: no software keyboard comes up for it
+        /// ([`crate::keyboard::no_software_keyboard`]).
+        #[unsafe(method_id(inputView))]
+        fn input_view(&self) -> Option<Retained<UIView>> {
+            crate::keyboard::no_software_keyboard(self)
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -512,7 +548,15 @@ define_class!(
             let (text, html) = {
                 let texts = self.ivars().texts.borrow();
                 let model = self.ivars().model.borrow();
-                (model.text(&*texts), model.html(&*texts))
+                // The engine makes it when some of the area's texts have no
+                // view (`EngineControl::selection_copy`).
+                let mounted = || (model.text(&*texts), model.html(&*texts));
+                match &*self.ivars().control.borrow() {
+                    Some(control) => {
+                        control.selection_copy(self.ivars().id.get(), &model, mounted)
+                    }
+                    None => mounted(),
+                }
             };
             // Bold, italic and links go as HTML too, for rich text editors.
             match html {
@@ -615,7 +659,7 @@ define_class!(
                 let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
                 let clicks = self.click_count(location);
                 let shift = modifiers & SHIFT != 0;
-                let window_start = recognizer.locationInView(None);
+                let window_start = crate::touch::recognizer_in_window(recognizer);
                 let has_press = has_press_target(&area, location);
                 self.ivars().pointer_start.set(Some(window_start));
                 self.ivars()
@@ -638,7 +682,7 @@ define_class!(
                 }
             } else if state == UIGestureRecognizerState::Changed {
                 if !self.ivars().pointer_dragging.get() {
-                    let window_at = recognizer.locationInView(None);
+                    let window_at = crate::touch::recognizer_in_window(recognizer);
                     let past_slop = self.ivars().pointer_start.get().is_some_and(|start| {
                         (window_at.x - start.x).hypot(window_at.y - start.y)
                             > CGFloat::from(nsh_core::input::PRESS_SLOP.0)
@@ -657,7 +701,7 @@ define_class!(
                 }
                 // A drag held near or past the edge of a scroll view around
                 // its focus scrolls it (#2996).
-                let window_at = recognizer.locationInView(None);
+                let window_at = crate::touch::recognizer_in_window(recognizer);
                 self.ivars().pointer.set(Some(window_at));
                 if self.past_edge(window_at).is_some() {
                     self.autoscroll();
@@ -768,8 +812,8 @@ define_class!(
                 .unwrap_or(CGRect::new(CGPoint::ZERO, CGSize::ZERO))
         }
 
-        /// `UIEditMenuInteractionDelegate`: the system's actions, then the
-        /// area's own (`selectionMenu`).
+        /// `UIEditMenuInteractionDelegate`: the system's actions when
+        /// `contextMenu` is unset, else only the area's menu.
         #[unsafe(method_id(editMenuInteraction:menuForConfiguration:suggestedActions:))]
         fn edit_menu_for_configuration(
             &self,
@@ -777,7 +821,7 @@ define_class!(
             _configuration: &AnyObject,
             suggested: &NSArray<UIMenuElement>,
         ) -> Option<Retained<UIMenu>> {
-            Some(self.menu_with(suggested))
+            self.menu_with(suggested)
         }
 
         #[unsafe(method(editMenuInteraction:willPresentMenuForConfiguration:animator:))]
@@ -1073,7 +1117,8 @@ impl AreaResponder {
             {
                 let b = scroll.bounds();
                 let (min, max) = offset_limits(scroll);
-                let p = scroll.convertPoint_fromView(at, None);
+                let p =
+                    scroll.convertPoint_fromView(at, crate::touch::window_of(scroll).as_deref());
                 let step = |at: CGFloat, origin: CGFloat, extent: CGFloat| {
                     autoscroll_step(Points((at - origin) as f32), Points(extent as f32)).0
                         as CGFloat
@@ -1140,7 +1185,7 @@ impl AreaResponder {
         scroll.setContentOffset_animated(to, false);
         // The texts moved: the focus follows the pointer over them.
         self.refresh_texts();
-        let local = area.convertPoint_fromView(at, None);
+        let local = area.convertPoint_fromView(at, crate::touch::window_of(&area).as_deref());
         let changed = {
             let texts = self.ivars().texts.borrow();
             self.ivars().model.borrow_mut().drag(&*texts, pt(local))
@@ -1543,7 +1588,12 @@ impl AreaResponder {
             let new = || {
                 UIView::initWithFrame(UIView::alloc(mtm), CGRect::new(CGPoint::ZERO, CGSize::ZERO))
             };
-            let (view, stem, knob) = (new(), new(), new());
+            let handle = SelectionHandle::alloc(mtm).set_ivars(());
+            // SAFETY: UIView's designated initializer.
+            let handle: Retained<SelectionHandle> = unsafe {
+                msg_send![super(handle), initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO)]
+            };
+            let (view, stem, knob) = (Retained::into_super(handle), new(), new());
             stem.setUserInteractionEnabled(false);
             knob.setUserInteractionEnabled(false);
             knob.layer().setCornerRadius(KNOB / 2.0);
@@ -1621,19 +1671,23 @@ impl AreaResponder {
         })
     }
 
-    /// The edit menu: the system's `suggested` actions, then the area's
-    /// items (`selectionMenu`), each group between separators an inline
-    /// section; a chosen item reports its id as the root's `Menu` event.
-    fn menu_with(&self, suggested: &NSArray<UIMenuElement>) -> Retained<UIMenu> {
+    /// The edit menu: the system's `suggested` actions when `contextMenu` is
+    /// unset; when set, only the area's items, each group between separators
+    /// an inline section. Copy and Select All run on this responder. An empty
+    /// `UIMenu`, not `None`, prevents UIKit presenting its default menu.
+    fn menu_with(&self, suggested: &NSArray<UIMenuElement>) -> Option<Retained<UIMenu>> {
         use nsh_core::desktop::MenuItem;
-        use objc2_ui_kit::{UIAction, UIMenuElementAttributes, UIMenuOptions};
+        use objc2_ui_kit::UIMenuOptions;
 
         let mtm = self.mtm();
-        let items = self
-            .superview()
-            .and_then(|area| area.downcast_ref::<NshView>().map(NshView::selection_menu))
-            .unwrap_or_default();
-        let mut children: Vec<Retained<UIMenuElement>> = suggested.to_vec();
+        let context = self.superview().and_then(|area| {
+            area.downcast_ref::<NshView>()
+                .and_then(NshView::context_menu)
+        });
+        let mut children: Vec<Retained<UIMenuElement>> = match &context {
+            Some(_) => Vec::new(),
+            None => suggested.to_vec(),
+        };
         let mut group: Vec<Retained<UIMenuElement>> = Vec::new();
         let flush = |group: &mut Vec<Retained<UIMenuElement>>,
                      children: &mut Vec<Retained<UIMenuElement>>| {
@@ -1651,47 +1705,94 @@ impl AreaResponder {
             children.push(Retained::into_super(section));
             group.clear();
         };
-        for item in items.iter() {
-            match item {
-                MenuItem::Action(action) => {
-                    let (id, control) = (action.id, self.ivars().control.borrow().clone());
-                    let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-                        if let Some(control) = control.as_ref().filter(|_| id != 0) {
-                            control.dispatch_event(
-                                nsh_core::ROOT_ID,
-                                EventKind::Menu,
-                                EventPayload::Map(vec![(
-                                    "id",
-                                    PayloadValue::Number(f64::from(id)),
-                                )]),
-                            );
-                        }
-                    });
-                    let image = action.symbol.as_deref().and_then(|name| {
-                        objc2_ui_kit::UIImage::systemImageNamed(&NSString::from_str(name))
-                    });
-                    // SAFETY: UIKit copies the handler; the block stays while
-                    // the action does.
-                    let element = unsafe {
-                        UIAction::actionWithTitle_image_identifier_handler(
-                            &NSString::from_str(&action.label),
-                            image.as_deref(),
-                            None,
-                            (&*handler as *const block2::DynBlock<_>).cast_mut(),
-                            mtm,
-                        )
-                    };
-                    if !action.enabled {
-                        element.setAttributes(UIMenuElementAttributes::Disabled);
-                    }
-                    group.push(Retained::into_super(element));
+        if let Some(items) = context {
+            for item in items.iter() {
+                match item {
+                    MenuItem::Action(action) => group.push(self.app_action(action)),
+                    MenuItem::Separator => flush(&mut group, &mut children),
+                    MenuItem::Submenu { .. } => {}
                 }
-                MenuItem::Separator => flush(&mut group, &mut children),
-                MenuItem::Submenu { .. } => {}
             }
         }
         flush(&mut group, &mut children);
-        UIMenu::menuWithChildren(&NSArray::from_retained_slice(&children), mtm)
+        Some(UIMenu::menuWithChildren(
+            &NSArray::from_retained_slice(&children),
+            mtm,
+        ))
+    }
+
+    /// An app item, or Copy / Select All of this area with its standard label.
+    fn app_action(&self, action: &nsh_core::desktop::MenuAction) -> Retained<UIMenuElement> {
+        use nsh_core::desktop::{MenuLabels, MenuRole};
+        use objc2_ui_kit::{UIAction, UIMenuElementAttributes};
+
+        let mtm = self.mtm();
+        let role = action.role;
+        let label = match (action.label.is_empty(), role) {
+            (false, _) => action.label.clone(),
+            (true, Some(role)) => objc2_foundation::NSLocale::preferredLanguages()
+                .firstObject()
+                .and_then(|language| MenuLabels::__for_language(&language.to_string(), false))
+                .unwrap_or_default()
+                .label(role)
+                .to_owned(),
+            (true, None) => String::new(),
+        };
+        let role_enabled = match role {
+            Some(MenuRole::Copy) => !self.ivars().model.borrow().is_empty(),
+            Some(MenuRole::SelectAll) => !self.all_selected(),
+            _ => true,
+        };
+        let (id, control) = (action.id, self.ivars().control.borrow().clone());
+        let this = objc2::rc::Weak::from_retained(&self.retain());
+        let handler = RcBlock::new(move |_: NonNull<UIAction>| {
+            if let Some(role) = role {
+                let Some(this) = this.load() else {
+                    return;
+                };
+                // SAFETY: this responder implements both selection actions;
+                // UIKit calls the handler with the action on the main thread.
+                unsafe {
+                    match role {
+                        MenuRole::Copy => {
+                            let _: () = msg_send![&*this, copy: std::ptr::null::<AnyObject>()];
+                        }
+                        MenuRole::SelectAll => {
+                            let _: () = msg_send![&*this, selectAll: std::ptr::null::<AnyObject>()];
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            if let Some(control) = control.as_ref().filter(|_| id != 0) {
+                control.dispatch_event(
+                    nsh_core::ROOT_ID,
+                    EventKind::Menu,
+                    EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+                );
+            }
+        });
+        // `symbol` is for header menus, not this selection menu.
+        // SAFETY: UIKit copies the handler; the block stays while the action does.
+        let element = unsafe {
+            UIAction::actionWithTitle_image_identifier_handler(
+                &NSString::from_str(&label),
+                None,
+                None,
+                (&*handler as *const block2::DynBlock<_>).cast_mut(),
+                mtm,
+            )
+        };
+        let mut attributes = UIMenuElementAttributes::empty();
+        if action.destructive {
+            attributes |= UIMenuElementAttributes::Destructive;
+        }
+        if !action.enabled || !role_enabled {
+            attributes |= UIMenuElementAttributes::Disabled;
+        }
+        element.setAttributes(attributes);
+        Retained::into_super(element)
     }
 
     /// `UIEditMenuInteraction` on the responder, if the system has it
@@ -1721,6 +1822,14 @@ impl AreaResponder {
         if !self.ivars().touch.get() {
             return;
         }
+        let context = self.superview().and_then(|area| {
+            area.downcast_ref::<NshView>()
+                .and_then(NshView::context_menu)
+        });
+        if context.as_ref().is_some_and(|items| items.is_empty()) {
+            self.hide_menu();
+            return;
+        }
         let Some(rect) = self.selection_rect() else {
             return;
         };
@@ -1742,6 +1851,11 @@ impl AreaResponder {
                 }
             }
             _ => {
+                // iOS 15's `UIMenuController` cannot show the app's items.
+                if context.is_some() {
+                    self.hide_menu();
+                    return;
+                }
                 objc2_ui_kit::UIMenuController::sharedMenuController(self.mtm())
                     .showMenuFromView_rect(self, rect);
             }

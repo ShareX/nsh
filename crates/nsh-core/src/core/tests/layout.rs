@@ -721,6 +721,77 @@ fn a_layout_animation_on_a_node_animates_the_frames_it_moves() {
     );
 }
 
+/// The layout animation a change of view 2's height comes with, asked for
+/// with `curve` on view `target` (the root: the whole commit) with reduced
+/// motion.
+fn animation_with_reduced_motion(
+    target: NodeId,
+    curve: crate::LayoutCurve,
+) -> Option<crate::LayoutAnimation> {
+    let mut c = core();
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        reduce_motion: true,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("height", StyleValue::Number(100.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: target,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(crate::LayoutTransition::new(curve, 300.0)),
+                    ..Default::default()
+                }),
+            },
+            style_op(2, &[("height", StyleValue::Number(56.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Frame { id: 2, .. })),
+        "{:?}",
+        batch.items
+    );
+    batch.items.iter().find_map(|m| match m {
+        MountItem::LayoutAnimation(animation) => Some(*animation),
+        _ => None,
+    })
+}
+
+#[test]
+fn reduced_motion_changes_the_layout_at_once() {
+    use crate::LayoutCurve::{EaseOut, Keyboard};
+    // The whole commit's still comes, without its phases: `onEnd` waits for
+    // it in a browser.
+    let empty = Some(crate::LayoutAnimation::default());
+    assert_eq!(animation_with_reduced_motion(ROOT_ID, EaseOut), empty);
+    assert_eq!(animation_with_reduced_motion(2, EaseOut), None);
+    for target in [ROOT_ID, 2] {
+        // The keyboard still slides in, and what makes room for it along.
+        let animation = animation_with_reduced_motion(target, Keyboard);
+        assert!(animation.is_some_and(|a| a.update.is_some()), "{target}");
+    }
+}
+
 /// A header (2) that collapses with a scoped layout animation over a
 /// `flex-1` list (4) that gains a row (12) at its top in the same commit:
 /// the list grows along with the header, but its rows move because of the
@@ -796,6 +867,80 @@ fn a_layout_animation_does_not_carry_into_a_list_that_updates() {
             "row {row} changes at once: {frames:?}"
         );
     }
+}
+
+/// A region (4) that closes with a scoped layout animation above a group (6)
+/// that only positions its head (8) and what is under it (10), so it gets no
+/// view where a platform flattens: the group goes up by 598.5 device pixels,
+/// which rounds the head to another height, and still the head moves once,
+/// with the animation (#8628).
+#[test]
+fn a_flattened_group_below_a_closing_region_moves_with_it() {
+    let mut c = core();
+    at_ratio(&mut c, 2.625);
+    let mut ops = Vec::new();
+    for (id, parent, height, drawn) in [
+        (2, 1, None, true),
+        (4, 2, Some(228.0), true),
+        (6, 2, None, false),
+        (8, 6, Some(44.0), true),
+        (10, 6, Some(44.0), true),
+    ] {
+        ops.push(Op::Create { id, tag: Tag::View });
+        let mut style = Vec::new();
+        if let Some(height) = height {
+            style.push(("height", StyleValue::Number(height)));
+        }
+        if drawn {
+            style.push(("backgroundColor", StyleValue::Str("#222222")));
+        }
+        ops.push(style_op(id, &style));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let mut flattener = crate::flatten::Flattener::new();
+    flattener.rewrite(&mut c.commit().unwrap());
+    assert!(flattener.is_flat(6));
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring { damping_ratio: 1.0 },
+        265.0,
+    );
+    apply(
+        &mut c,
+        vec![
+            style_op(4, &[("height", StyleValue::Number(0.0))]),
+            Op::Command {
+                id: 4,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(spring),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let head = |items: &[MountItem]| {
+        let mut current = None;
+        let mut head = Vec::new();
+        for item in items {
+            match item {
+                MountItem::LayoutAnimation(a) => current = a.update,
+                MountItem::Frame { id: 8, frame } => {
+                    head.push((frame.origin.y.0, frame.size.height.0 * 2.625, current));
+                }
+                _ => {}
+            }
+        }
+        head
+    };
+    let mut batch = c.commit().unwrap();
+    // In the group it only rounds to another height, at once.
+    assert_eq!(head(&batch.items), [(0.0, 116.0, None)]);
+    flattener.rewrite(&mut batch);
+    assert_eq!(head(&batch.items), [(0.0, 116.0, Some(spring))]);
 }
 
 #[test]
@@ -889,6 +1034,354 @@ fn a_scoped_layout_animation_closes_before_the_batch_ends() {
         Some(None),
         "commit 2 frames must not inherit commit 1's scoped layout animation: {frames:?}"
     );
+}
+
+/// Views of `ops`' (id, parent, height) in order; no height, its content's.
+fn stacked(views: &[(NodeId, NodeId, Option<f32>)]) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for &(id, parent, height) in views {
+        ops.push(Op::Create { id, tag: Tag::View });
+        if let Some(height) = height {
+            ops.push(style_op(id, &[("height", StyleValue::Number(height))]));
+        }
+        ops.push(put(parent, id, None));
+    }
+    ops
+}
+
+fn put(parent: NodeId, child: NodeId, before: Option<NodeId>) -> Op {
+    Op::Insert {
+        parent,
+        child,
+        before,
+    }
+}
+
+fn take_out(parent: NodeId, child: NodeId) -> Op {
+    Op::Remove { parent, child }
+}
+
+fn joined(ops: [Vec<Op>; 2]) -> Vec<Op> {
+    ops.into_iter().flatten().collect()
+}
+
+fn animate(id: NodeId) -> Op {
+    Op::Command {
+        id,
+        command: Command::LayoutAnimation(crate::LayoutAnimation {
+            update: Some(crate::LayoutTransition::new(
+                crate::LayoutCurve::FittedSpring { damping_ratio: 1.0 },
+                265.0,
+            )),
+            ..Default::default()
+        }),
+    }
+}
+
+/// The views the next commit gives a frame, each with whether it animates.
+fn motions(c: &mut Core<FakeEngine>, ops: Vec<Op>) -> std::collections::BTreeMap<NodeId, bool> {
+    apply(c, ops);
+    let mut animated = false;
+    let mut out = std::collections::BTreeMap::new();
+    for item in c.commit().map(|b| b.items).unwrap_or_default() {
+        match item {
+            MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+            MountItem::Frame { id, .. } => {
+                out.insert(id, animated);
+            }
+            _ => {}
+        }
+    }
+    // Whatever the commit had, what it noted goes with it.
+    assert!(c.put_back.is_empty());
+    assert!(c.put_back_keys.0.iter().all(|&bits| bits == 0));
+    out
+}
+
+/// A region (2) of content (4) with rows 6, 8 and 10, and a view after it
+/// (12).
+fn region() -> Core<FakeEngine> {
+    let mut c = core();
+    motions(
+        &mut c,
+        stacked(&[
+            (2, 1, None),
+            (4, 2, None),
+            (6, 4, Some(10.0)),
+            (8, 4, Some(10.0)),
+            (10, 4, Some(10.0)),
+            (12, 1, Some(10.0)),
+        ]),
+    );
+    c
+}
+
+/// #8703: the rows of content put back in a region that animates were laid
+/// out last before it left.
+#[test]
+fn views_put_back_in_an_animated_region_take_their_frames_at_once() {
+    // Changed while it is out, or in the commit that puts it back.
+    for order in 0..2 {
+        let mut c = region();
+        motions(&mut c, vec![take_out(2, 4)]);
+        let change = vec![put(4, 10, Some(6))];
+        let ops = match order {
+            0 => {
+                motions(&mut c, change);
+                vec![animate(2), put(2, 4, None)]
+            }
+            _ => joined([vec![animate(2), put(2, 4, None)], change]),
+        };
+        let seen = motions(&mut c, ops);
+        assert_eq!(
+            seen,
+            [(2, true), (6, false), (8, false), (10, false), (12, true)].into(),
+            "order {order}"
+        );
+    }
+}
+
+/// JS's ops of a turn may ask for the animation after what they insert, and
+/// what they ask lasts for their commit only.
+#[test]
+fn an_animation_asked_for_after_an_insert_finds_what_it_put_back() {
+    let out = || {
+        let mut c = region();
+        motions(&mut c, vec![take_out(2, 4)]);
+        motions(&mut c, vec![put(4, 10, Some(6))]);
+        c
+    };
+    let mut c = out();
+    let seen = motions(&mut c, vec![put(2, 4, None), animate(2)]);
+    let expected = [(2, true), (6, false), (8, false), (10, false), (12, true)];
+    assert_eq!(seen, expected.into());
+
+    // Asked for a node that is gone: nothing animates, nothing stays.
+    let mut c = out();
+    for op in [put(2, 4, None), animate(98)] {
+        let _ = c.apply(op);
+    }
+    let seen = motions(&mut c, vec![]);
+    assert!(seen.values().all(|animates| !animates), "{seen:?}");
+    // A move in the next commit animates as any other.
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, None)]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+
+    // Asked for in one commit, put back in the next: as without asking.
+    let mut c = out();
+    motions(&mut c, vec![animate(2)]);
+    let seen = motions(&mut c, vec![put(2, 4, None)]);
+    assert!(seen.values().all(|animates| !animates), "{seen:?}");
+}
+
+/// A view put back and released in one commit leaves nothing to the one
+/// that takes its place in the core: rows that move into that one animate.
+#[test]
+fn a_view_put_back_and_released_is_not_the_next_one() {
+    let mut c = region();
+    motions(&mut c, stacked(&[(20, 2, Some(10.0))]));
+    motions(&mut c, vec![take_out(2, 20)]);
+    let old = c.key(20).unwrap();
+    let mut ops = vec![animate(2), put(2, 20, Some(4)), Op::Release { id: 20 }];
+    ops.push(Op::Create {
+        id: 22,
+        tag: Tag::View,
+    });
+    ops.extend([put(2, 22, Some(4)), put(22, 10, None)]);
+    let seen = motions(&mut c, ops);
+    assert_eq!(c.key(22), Ok(old), "the key is used again");
+    assert_eq!(seen.get(&10), Some(&true), "{seen:?}");
+}
+
+/// What comes back in a commit that animates its whole layout is not taken
+/// for what comes back in the next one.
+#[test]
+fn a_view_that_came_back_in_a_whole_animation_moves_in_the_next_commit() {
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    motions(&mut c, vec![animate(1), animate(2), put(2, 4, None)]);
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, Some(6))]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+}
+
+/// Two views that gain a child in one commit both keep their size change
+/// from their content: the one below the region moves and grows with it,
+/// and what was in it takes its place at once.
+#[test]
+fn each_view_that_gains_a_child_places_its_content_at_once() {
+    let mut c = region();
+    motions(&mut c, stacked(&[(20, 1, None), (22, 20, Some(10.0))]));
+    let mut ops = vec![animate(2)];
+    ops.extend(stacked(&[(24, 4, Some(10.0)), (26, 20, Some(10.0))]));
+    // In front of what it had, which moves down.
+    let Some(Op::Insert { before, .. }) = ops.last_mut() else {
+        unreachable!()
+    };
+    *before = Some(22);
+    let seen = motions(&mut c, ops);
+    assert_eq!((seen[&20], seen[&22]), (true, false), "{seen:?}");
+}
+
+/// However few or many views came back in a large tree, they move in the
+/// next commit: what notes them is cleared one by one while they are fewer
+/// than its words, and at once from there on.
+#[test]
+fn views_that_came_back_in_a_large_tree_move_in_the_next_commit() {
+    let rows: Vec<NodeId> = (0..200).map(|i| 100 + 2 * i).collect();
+    for count in [1, 3, 4, 5] {
+        let mut c = region();
+        let views: Vec<_> = rows.iter().map(|&id| (id, 4, Some(10.0))).collect();
+        motions(&mut c, stacked(&views));
+        let back = &rows[rows.len() - count..];
+        motions(&mut c, back.iter().map(|&id| take_out(4, id)).collect());
+        let mut ops = vec![animate(2)];
+        ops.extend(back.iter().map(|&id| put(4, id, Some(6))));
+        let seen = motions(&mut c, ops);
+        assert!(back.iter().all(|id| !seen[id]), "{count}: {seen:?}");
+        assert_eq!(
+            c.put_back_keys.0.len(),
+            4,
+            "the words the counts are around"
+        );
+        let seen = motions(&mut c, vec![animate(2), put(4, 8, Some(back[0]))]);
+        assert!(back.iter().all(|id| seen[id]), "{count}: {seen:?}");
+    }
+}
+
+/// A view that moves to another one it follows animates its own frame
+/// alone (`follow.rs`): not when it came back in the commit, itself or with
+/// what it is in, but when only something else did.
+#[test]
+fn a_follower_that_comes_back_takes_its_frame_at_once() {
+    let follow = |id| Op::SetProp {
+        id: 20,
+        prop: Prop::Follow(Some(crate::element::FollowTarget::of_node(id))),
+    };
+    // Alone, it forgets the row it is at as it leaves: that row goes too.
+    let cases = [vec![(2, 4)], vec![(4, 20), (4, 6)], vec![(1, 12)]];
+    let animates = cases.map(|views| {
+        let mut c = region();
+        let mut ops = stacked(&[(20, 4, None)]);
+        ops.extend([
+            style_op(20, &[("position", StyleValue::Str("absolute"))]),
+            Op::SetProp {
+                id: 20,
+                prop: Prop::FollowTransition(Some(crate::LayoutTransition::new(
+                    crate::LayoutCurve::EaseOut,
+                    160.0,
+                ))),
+            },
+            follow(6),
+        ]);
+        motions(&mut c, ops);
+        let out = views.iter().map(|&(parent, id)| take_out(parent, id));
+        motions(&mut c, out.collect());
+        let back = views.iter().map(|&(parent, id)| put(parent, id, None));
+        let seen = motions(&mut c, back.chain([follow(10)]).collect());
+        seen.get(&20).copied()
+    });
+    assert_eq!(animates, [Some(false), Some(false), Some(true)]);
+}
+
+/// What only moves in the tree animates as it did: in its parent, to
+/// another, and taken out and put back in one commit.
+#[test]
+fn views_that_move_in_an_animated_region_still_animate() {
+    let reorder = vec![put(4, 10, Some(6))];
+    let again = vec![take_out(4, 10), put(4, 10, Some(6))];
+    let whole = vec![take_out(2, 4), put(2, 4, None), put(4, 10, Some(6))];
+    for ops in [reorder, again, whole] {
+        let seen = motions(&mut region(), joined([vec![animate(2)], ops]));
+        assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+    }
+    let seen = motions(&mut region(), vec![animate(2), put(2, 12, Some(4))]);
+    assert_eq!(seen.get(&12), Some(&true), "{seen:?}");
+    // Into a view made in the commit, which has no frame to come from.
+    let mut ops = vec![animate(2)];
+    ops.extend(stacked(&[(14, 2, None)]));
+    ops.extend([put(14, 10, None), put(14, 6, None)]);
+    let seen = motions(&mut region(), ops);
+    assert_eq!((seen[&10], seen[&6]), (true, true), "{seen:?}");
+    // A view that came back once moves as any other from then on.
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    motions(&mut c, vec![put(2, 4, None)]);
+    let seen = motions(&mut c, vec![animate(2), put(4, 10, Some(6))]);
+    assert_eq!(seen, [(6, true), (8, true), (10, true)].into());
+}
+
+/// Kept views whose wrapper is replaced in one commit never left.
+#[test]
+fn views_keep_moving_when_their_wrapper_is_swapped() {
+    let mut c = region();
+    let mut ops = vec![animate(2)];
+    ops.extend([10, 8, 6].map(|row| take_out(4, row)));
+    ops.extend([take_out(2, 4), Op::Release { id: 4 }]);
+    ops.extend(stacked(&[(14, 2, None)]));
+    ops.extend([10, 8, 6].map(|row| put(14, row, None)));
+    let seen = motions(&mut c, ops);
+    assert_eq!((seen[&10], seen[&6]), (true, true), "{seen:?}");
+}
+
+/// Put back in a view that was itself made out of the tree: it shows for
+/// the first time since with that view.
+#[test]
+fn a_view_comes_back_in_a_view_made_since() {
+    let mut c = region();
+    motions(&mut c, vec![take_out(2, 4)]);
+    let mut ops = vec![Op::Create {
+        id: 14,
+        tag: Tag::View,
+    }];
+    ops.extend([put(14, 4, None), put(4, 10, Some(6))]);
+    motions(&mut c, ops);
+    let seen = motions(&mut c, vec![animate(2), put(2, 14, None)]);
+    for row in [6, 8, 10] {
+        assert_eq!(seen.get(&row), Some(&false), "{seen:?}");
+    }
+    assert_eq!(seen.get(&12), Some(&true), "{seen:?}");
+}
+
+/// The region comes back itself, or in a view around it (a collapsible in
+/// one that opens): nothing in what came back animates, what it pushes
+/// along does.
+#[test]
+fn a_region_that_comes_back_animates_only_what_is_around_it() {
+    for back in [2, 4] {
+        // Region 6 in 4 in 2, a view after each.
+        let mut c = core();
+        motions(
+            &mut c,
+            stacked(&[
+                (2, 1, None),
+                (4, 2, None),
+                (6, 4, None),
+                (8, 6, Some(10.0)),
+                (10, 6, Some(10.0)),
+                (12, 4, Some(10.0)),
+                (14, 2, Some(10.0)),
+                (16, 1, Some(10.0)),
+            ]),
+        );
+        let (from, before) = if back == 2 { (1, 16) } else { (2, 14) };
+        motions(&mut c, vec![take_out(from, back)]);
+        let seen = motions(
+            &mut c,
+            vec![
+                animate(6),
+                put(from, back, Some(before)),
+                put(6, 10, Some(8)),
+                style_op(8, &[("height", StyleValue::Number(30.0))]),
+            ],
+        );
+        for id in [6, 8, 10, 12] {
+            assert_eq!(seen.get(&id), Some(&false), "{id} in {back}: {seen:?}");
+        }
+        assert_eq!(seen.get(&16), Some(&true), "{back}: {seen:?}");
+        if back == 4 {
+            assert_eq!(seen.get(&14), Some(&true), "{seen:?}");
+        }
+    }
 }
 
 #[test]
@@ -1061,6 +1554,578 @@ fn container_queries_follow_inserts_and_padding() {
     apply(&mut c, vec![class_op(2, "@container w-full px-[300px]")]);
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 4).unwrap().origin.x.0, 8.0);
+}
+
+#[test]
+fn container_queries_clear_when_leaving_container() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    view_with_classes(&mut c, 3, "w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(4, "p-2 @md:p-8"),
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(5, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 32.0);
+
+    // Direct reparent to a plain non-container parent restores `p-2`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 8.0);
+
+    // Moving back into the wide container restores `p-8`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 32.0);
+
+    // Detaching, releasing the old container so `containers` drains, then
+    // inserting into a plain parent still restores `p-2`.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 4,
+        }],
+    );
+    apply(&mut c, vec![Op::Release { id: 2 }]);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 8.0);
+}
+
+#[test]
+fn container_queries_follow_subtree_migration() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container/outer w-full");
+    view_with_classes(&mut c, 3, "w-full");
+    apply(
+        &mut c,
+        vec![
+            // Plain wrapper (no `@md:` of its own) holding a descendant that reads the outer container.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "p-2 @md:p-8"),
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            // Inner container with one child querying the inner container and one querying `outer`.
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            class_op(7, "@container w-[600px]"),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            class_op(8, "p-2 @md:p-8"),
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            style_op(9, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            class_op(10, "p-2 @md/outer:p-8"),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            style_op(11, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 9).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 11).unwrap().origin.x.0, 32.0);
+
+    // Moving the plain wrapper out restores `p-2` on its descendant.
+    // Moving the inner container out keeps `p-8` for the inner query and restores `p-2` for `outer`.
+    apply(
+        &mut c,
+        vec![
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 8.0);
+    // Node 9 keeps `p-8` from its moved inner container, so no frame item is emitted.
+    assert_eq!(frame_of(&batch, 9), None);
+    let key9 = c.key(9).unwrap();
+    assert_eq!(c.nodes[key9 as usize].frame.origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 11).unwrap().origin.x.0, 8.0);
+}
+
+#[test]
+fn container_queries_follow_switching_containers() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-[600px]");
+    view_with_classes(&mut c, 3, "@container w-[300px]");
+    view_with_classes(&mut c, 4, "@container/wide w-[600px]");
+    view_with_classes(&mut c, 5, "@container/other w-[600px]");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            class_op(6, "p-2 @md:p-8"),
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            class_op(8, "p-2 @md/wide:p-8"),
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            style_op(9, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 9).unwrap().origin.x.0, 32.0);
+
+    // Wide -> narrow and named `wide` -> differently-named `other`.
+    apply(
+        &mut c,
+        vec![
+            Op::Insert {
+                parent: 3,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 5,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 8.0);
+    assert_eq!(frame_of(&batch, 9).unwrap().origin.x.0, 8.0);
+
+    // Switching back to the wide container restores `p-8`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 6,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 32.0);
+}
+
+#[test]
+fn container_queries_remove_and_reinsert_in_same_container_sends_no_view_style() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(
+                3,
+                "bg-red-500 transition-colors duration-500 @md:bg-blue-500",
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(view_style_of(&batch, 3).is_some());
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 3,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "removing from a container must not emit ViewStyle: {:?}",
+        batch.items
+    );
+
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "reinserting into the same container must not emit ViewStyle: {:?}",
+        batch.items
+    );
+}
+
+#[test]
+fn container_queries_removing_screen_or_modal_sends_no_view_style() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Stack,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "bg-red-500 @md:bg-blue-500"),
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Modal,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            class_op(7, "bg-red-500 @md:bg-blue-500"),
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(view_style_of(&batch, 5).is_some());
+    assert!(view_style_of(&batch, 7).is_some());
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "removing a Screen must not emit ViewStyle: {:?}",
+        batch.items
+    );
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 6,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "removing a Modal must not emit ViewStyle: {:?}",
+        batch.items
+    );
+}
+
+#[test]
+fn container_queries_child_taken_from_detached_subtree_clears_styles() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    view_with_classes(&mut c, 3, "w-full");
+    apply(
+        &mut c,
+        vec![
+            // Plain wrapper holding two `@md:` children.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "p-2 @md:p-8"),
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            class_op(7, "p-2 @md:p-8"),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(8, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 8).unwrap().origin.x.0, 32.0);
+
+    // Detach wrapper and release the old container so `containers` drains.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "detaching wrapper must not emit ViewStyle: {:?}",
+        batch.items
+    );
+    assert!(c.containers.is_empty());
+
+    // Direct reparent of child 5 out of the detached wrapper clears `@md:p-8`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 5,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 8.0);
+
+    // Detach child 7 from the detached wrapper, release the wrapper, then
+    // insert child 7 under the plain parent: `@md:p-8` still clears.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 7,
+            },
+            Op::Release { id: 4 },
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 8).unwrap().origin.x.0, 8.0);
 }
 
 #[test]
@@ -1310,7 +2375,7 @@ fn grid_auto_tracks_stretch_unless_aligned() {
 
 #[test]
 fn prose_respects_responsive_widths_and_inherited_font_updates() {
-    let mut c = Core::new(SizedEngine, size_pt(2000.0, 480.0));
+    let mut c = Core::any(SizedEngine, size_pt(2000.0, 480.0));
     for (id, tag, classes, parent) in [
         (2, Tag::View, "text-[20px]", ROOT_ID),
         (3, Tag::Text, "max-w-prose w-full h-[10px]", 2),
@@ -1645,6 +2710,419 @@ fn a_card_holds_its_flex_one_body() {
     }
 }
 
+/// The height of a container sized by its content (`container`), 120 wide
+/// by its first item, holding a second one styled `item` around a 40 × 10
+/// box, in a 200pt column.
+fn hug_height(container: &[(&str, StyleValue)], item: &[(&str, StyleValue)]) -> f32 {
+    let mut c = core();
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let number = StyleValue::Number;
+    let mut own = vec![("alignSelf", StyleValue::Str("flex-start"))];
+    own.extend_from_slice(container);
+    let mut ops = vec![
+        view(2),
+        style_op(2, &[("width", number(200.0))]),
+        view(3),
+        style_op(3, &own),
+        view(4),
+        style_op(4, &[("width", number(120.0)), ("height", number(10.0))]),
+        view(5),
+        style_op(5, item),
+        view(6),
+        style_op(6, &[("width", number(40.0)), ("height", number(10.0))]),
+    ];
+    for (parent, child) in [(5, 6), (3, 4), (3, 5), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    frame_of(&batch, 3).unwrap().size.height.0
+}
+
+/// A container sized by its content is as tall as its items are once their
+/// percentages are resolved against its width, as in a browser: it kept the
+/// height measured before its width was known, and the items painted past it.
+#[test]
+fn a_box_sized_by_its_content_holds_what_percentages_add() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let wrap = ("flexWrap", text("wrap"));
+    let absolute = ("position", text("absolute"));
+    // 10%, 20% and 50% of the 120 the first item makes the container.
+    let cases: [(&[_], &[_], f32); 11] = [
+        (&[], &[("padding", text("10%"))], 10.0 + 34.0),
+        (&[], &[("marginTop", text("10%"))], 10.0 + 22.0),
+        (
+            &[],
+            &[("width", text("50%")), ("aspectRatio", number(2.0))],
+            10.0 + 30.0,
+        ),
+        (
+            &[("padding", number(10.0))],
+            &[("paddingTop", text("20%"))],
+            30.0 + 34.0,
+        ),
+        (
+            &[("maxWidth", number(80.0))],
+            &[("paddingTop", text("20%"))],
+            10.0 + 26.0,
+        ),
+        (&[absolute], &[("paddingTop", text("20%"))], 10.0 + 34.0),
+        // 160 wide: both items side by side.
+        (&[row], &[("marginTop", text("10%"))], 26.0),
+        // No longer side by side in 160, once 50% is 80 and 10% is 16.
+        (&[row, wrap], &[("flexBasis", text("50%"))], 20.0),
+        (&[row, wrap, ("columnGap", text("10%"))], &[], 20.0),
+        // What does not read the width keeps its size, and what is out of
+        // the flow does not count.
+        (&[], &[("padding", number(5.0))], 10.0 + 20.0),
+        (&[], &[absolute, ("paddingTop", text("20%"))], 10.0),
+    ];
+    for (container, item, height) in cases {
+        let got = hug_height(container, item);
+        assert!(
+            (got - height).abs() < 0.01,
+            "{container:?} around {item:?}: {got}, not {height}"
+        );
+    }
+}
+
+/// An image sized by a percentage does not narrow the boxes around it that
+/// its natural width sizes: resolved while a box further out was still
+/// working out its width, the percentage gave the image a smaller height,
+/// and that height a smaller width for all of them.
+#[test]
+fn an_image_with_a_percentage_keeps_the_boxes_around_it() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    for depth in 1..=4 {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", number(300.0)),
+                    ("flexDirection", text("row")),
+                    ("alignItems", text("flex-start")),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let image = 3 + depth;
+        for id in 3..=image {
+            let tag = if id == image { Tag::Image } else { Tag::View };
+            ops.push(Op::Create { id, tag });
+            ops.push(Op::Insert {
+                parent: id - 1,
+                child: id,
+                before: None,
+            });
+        }
+        ops.push(style_op(
+            image,
+            &[("width", text("50%")), ("flexShrink", number(1.0))],
+        ));
+        ops.push(Op::SetProp {
+            id: image,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(200.0, 100.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        });
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        for id in 3..image {
+            let size = frame_of(&batch, id).unwrap().size;
+            assert_eq!(size, size_pt(200.0, 50.0), "view {id} of {depth}");
+        }
+        let size = frame_of(&batch, image).unwrap().size;
+        assert_eq!(size, size_pt(100.0, 50.0), "image in {depth}");
+    }
+}
+
+/// Nor does an item of a row with an `aspectRatio` and a percentage of its
+/// width: its height, from the ratio, came back as a smaller width too.
+#[test]
+fn a_ratio_with_a_percentage_keeps_the_boxes_around_it() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let mut c = core();
+    let mut ops = Vec::new();
+    for (id, parent, style) in [
+        (2, ROOT_ID, &[("width", number(200.0)), row][..]),
+        (3, 2, &[]),
+        (4, 3, &[row]),
+        (
+            5,
+            4,
+            &[("width", text("50%")), ("aspectRatio", number(2.0))],
+        ),
+        (6, 5, &[("width", number(40.0)), ("height", number(30.0))]),
+        (7, 2, &[("width", number(30.0)), ("height", number(90.0))]),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, style),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // As in Chrome.
+    assert_eq!(
+        [3, 4, 5].map(|id| frame_of(&batch, id).unwrap().size),
+        [
+            size_pt(40.0, 90.0),
+            size_pt(40.0, 10.0),
+            size_pt(20.0, 10.0)
+        ]
+    );
+}
+
+/// A box around an image with a percentage is laid out one way while its
+/// parent's width is worked out and another once it is known, so its cached
+/// layouts tell the two apart: a box next to it resized and back leaves it
+/// as a layout from scratch does.
+#[test]
+fn an_image_with_a_percentage_is_not_answered_from_the_other_pass() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let start = ("alignItems", text("flex-start"));
+    // The image's box of a page whose other box is of each size in turn.
+    let image_box = |sizes: &[(f32, f32)]| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for (parent, id, tag, style) in [
+            (
+                ROOT_ID,
+                2,
+                Tag::View,
+                &[("width", number(300.0)), row, start][..],
+            ),
+            (2, 3, Tag::View, &[start]),
+            (3, 4, Tag::View, &[start]),
+            (4, 5, Tag::View, &[row]),
+            (
+                5,
+                6,
+                Tag::Image,
+                &[("width", text("50%")), ("flexShrink", number(1.0))],
+            ),
+            (3, 7, Tag::View, &[]),
+        ] {
+            ops.extend([
+                Op::Create { id, tag },
+                style_op(id, style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        ops.push(Op::SetProp {
+            id: 6,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(200.0, 100.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        });
+        let mut frame = None;
+        for &(width, height) in sizes {
+            ops.push(style_op(
+                7,
+                &[("width", number(width)), ("height", number(height))],
+            ));
+            apply(&mut c, std::mem::take(&mut ops));
+            if let Some(batch) = c.commit() {
+                frame = frame_of(&batch, 5).or(frame);
+            }
+        }
+        frame.unwrap()
+    };
+    let (small, wide) = ((40.0, 10.0), (250.0, 20.0));
+    assert_eq!(image_box(&[small, wide]), image_box(&[wide]));
+    assert_eq!(image_box(&[wide, small]), image_box(&[small]));
+}
+
+/// Boxes sized by their content, each a percentage of the one around it at
+/// most (a thread of replies), cost layouts in proportion to the depth and
+/// what is at it, as they do without the percentages worked out: each box
+/// was laid out at the width of every one around it, over and over, 12,013
+/// times in all 16 deep, 56,259 with padding and 486,470 with an image in
+/// each too. Working them out for the innermost few only is not enough:
+/// their widths differ, and every box around them is laid out for each.
+#[test]
+fn nested_boxes_with_percentages_do_not_multiply_layouts() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    // With `line` in each box, or an image, and a box styled `between`
+    // around it.
+    let layouts = |depth: u32, reply: &[_], line: Option<&str>, between: &[_]| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for level in 0..=depth {
+            let id = 2 + level * 4;
+            let parent = if level == 0 { ROOT_ID } else { id - 4 };
+            let style = if level == 0 {
+                vec![("width", number(300.0))]
+            } else {
+                [&[("alignSelf", text("flex-start"))], reply].concat()
+            };
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Create {
+                    id: id + 1,
+                    tag: line.map_or(Tag::Image, |_| Tag::Text),
+                },
+            ]);
+            let mut inserts = vec![(id, id + 1), (parent, id)];
+            if level > 0 && !between.is_empty() {
+                ops.push(Op::Create {
+                    id: id + 3,
+                    tag: Tag::View,
+                });
+                ops.push(style_op(id + 3, between));
+                inserts[1] = (id + 3, id);
+                inserts.push((parent, id + 3));
+            }
+            if let Some(line) = line {
+                ops.push(Op::CreateText {
+                    id: id + 2,
+                    text: line.into(),
+                });
+                inserts.push((id + 1, id + 2));
+            } else {
+                ops.push(Op::SetProp {
+                    id: id + 1,
+                    prop: Prop::Source(Some(ImageSource {
+                        uri: "asset:/photo.png".into(),
+                        size: Some(size_pt(40.0, 30.0)),
+                        scales: ImageScales::NONE,
+                        data: None,
+                    })),
+                });
+            }
+            for (parent, child) in inserts {
+                ops.push(Op::Insert {
+                    parent,
+                    child,
+                    before: None,
+                });
+            }
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c.layout.computed
+    };
+    let short = Some("hello");
+    let long = Some("a reply that is long enough to wrap to more than one line");
+    // A relayout boundary in a parent of a definite size only, which none of
+    // these is: what is in it counts.
+    let flexed = [
+        ("flex", number(1.0)),
+        ("overflow", text("hidden")),
+        ("maxWidth", text("90%")),
+    ];
+    let indented = [
+        ("flex", number(1.0)),
+        ("justifyContent", text("center")),
+        ("marginLeft", text("5%")),
+    ];
+    let paragraph = Some(
+        "a paragraph that goes on for a good while, so that it takes several lines at every \
+         width there is here, the widest and the narrowest too",
+    );
+    let most = ("maxWidth", text("90%"));
+    let (plain, padded) = ([most], [most, ("padding", number(4.0))]);
+    // As many as with the percentages left unresolved.
+    for (depth, reply, line, between, count) in [
+        (8, &plain[..], short, &[][..], 294),
+        (16, &plain, short, &[], 1085),
+        (16, &padded, short, &[], 2316),
+        (8, &plain, long, &[], 356),
+        (16, &plain, long, &[], 2906),
+        (16, &padded, None, &[], 1214),
+        (12, &plain, short, &flexed, 4558),
+        // With the innermost three worked out, 96,624.
+        (12, &[], paragraph, &indented, 8202),
+    ] {
+        let layouts = layouts(depth, reply, line, between);
+        assert!(
+            layouts <= count,
+            "{depth} deep, {reply:?} in {between:?}, {line:?}: {layouts} layouts"
+        );
+    }
+}
+
+/// Only boxes whose size can reach a container count towards the ones nested
+/// in it: past a few it leaves the percentages out, and a change in a box of
+/// a fixed size does not lay the container out again to notice.
+#[test]
+fn boxes_in_a_fixed_box_do_not_count_as_nested() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let height = |depth: u32, fixed: bool| {
+        let mut c = core();
+        // A container with an item 20 tall, `marginTop: 10%` of its width of
+        // 100, and one of 100 x 50 with `depth` more containers inside each
+        // other.
+        let mut boxes = vec![
+            (2, ROOT_ID, vec![("alignSelf", text("flex-start"))]),
+            (
+                3,
+                2,
+                vec![("height", number(20.0)), ("marginTop", text("10%"))],
+            ),
+            (4, 2, vec![("alignSelf", text("flex-start"))]),
+        ];
+        if fixed {
+            boxes[2].2 = vec![("width", number(100.0)), ("height", number(50.0))];
+        }
+        for id in 5..5 + depth {
+            let style = [("alignSelf", text("flex-start")), ("maxWidth", text("90%"))];
+            boxes.push((id, id - 1, style.to_vec()));
+        }
+        let inner = [("width", number(100.0)), ("height", number(50.0))];
+        boxes.push((5 + depth, 4 + depth, inner.to_vec()));
+        let mut ops = Vec::new();
+        for (id, parent, style) in boxes {
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        apply(&mut c, ops);
+        frame_of(&c.commit().unwrap(), 2).unwrap().size.height.0
+    };
+    assert_eq!(height(2, false), 80.0);
+    assert_eq!(height(4, false), 70.0, "the limit is reached");
+    assert_eq!(height(4, true), 80.0);
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
@@ -1925,4 +3403,486 @@ fn end_keeps_the_end_while_what_shows_there_is_measured() {
         .unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(scrolled_from(&batch, 0.0), 0.0, "no scroll once released");
+}
+
+/// `aspectRatio` follows the size an item is flexed to, not the one its
+/// style asks for; the sizes are Chrome's.
+#[test]
+fn aspect_ratio_follows_the_flexed_size() {
+    use StyleValue::{Number as N, Str as S};
+    type Props<'a> = &'a [(&'a str, StyleValue<'a>)];
+    // The item (with a child 3 by 3) in a flex container 200 wide, or 200
+    // tall in a column.
+    let item = |container: Props<'_>, item: Props<'_>| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        let small: Props<'_> = &[("width", N(3.0)), ("height", N(3.0))];
+        for (id, parent, style) in [(2, ROOT_ID, container), (3, 2, item), (4, 3, small)] {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, style));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let size = frame_of(&c.commit().unwrap(), 3).unwrap().size;
+        (size.width.0, size.height.0)
+    };
+    let row: Props<'_> = &[
+        ("flexDirection", S("row")),
+        ("width", N(200.0)),
+        ("alignItems", S("flex-start")),
+    ];
+    let stretch: Props<'_> = &[("flexDirection", S("row")), ("width", N(200.0))];
+    let column: Props<'_> = &[("height", N(200.0)), ("alignItems", S("flex-start"))];
+    let ratio = ("aspectRatio", N(5.0));
+    assert_eq!(item(row, &[("flex", N(1.0)), ratio]), (200.0, 40.0), "flex");
+    assert_eq!(
+        item(stretch, &[("flex", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "stretched"
+    );
+    assert_eq!(
+        item(column, &[("flex", N(1.0)), ratio]),
+        (1000.0, 200.0),
+        "column"
+    );
+    assert_eq!(
+        item(row, &[("width", N(100.0)), ("flexGrow", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "grown"
+    );
+    assert_eq!(
+        item(row, &[("width", N(400.0)), ("flexShrink", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "shrunk"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("maxWidth", N(100.0)), ratio]),
+        (100.0, 20.0),
+        "under a maximum"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("height", N(10.0)), ratio]),
+        (200.0, 10.0),
+        "a height of its own"
+    );
+    assert_eq!(
+        item(
+            row,
+            &[
+                ("flex", N(1.0)),
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio
+            ]
+        ),
+        (200.0, 56.0),
+        "content-box"
+    );
+    // Stretched in a column, it is as wide as its content.
+    let tall: Props<'_> = &[("height", N(200.0)), ("alignSelf", S("flex-start"))];
+    assert_eq!(
+        item(tall, &[("flex", N(1.0)), ratio]),
+        (3.0, 200.0),
+        "stretched in a column"
+    );
+    assert_eq!(
+        item(row, &[("width", S("50%")), ("flexGrow", N(1.0)), ratio]),
+        (200.0, 40.0),
+        "a percentage, grown"
+    );
+    let flat = ("aspectRatio", N(100.0));
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), flat]),
+        (200.0, 2.0),
+        "tall content"
+    );
+    assert_eq!(
+        item(row, &[("flex", N(1.0)), ("minHeight", S("auto")), flat]),
+        (200.0, 3.0),
+        "tall content, an automatic minimum"
+    );
+}
+
+/// What is sized by a percentage of an item that `aspectRatio` sizes, what
+/// its content adds to it, how wide a column around it is, and what is left
+/// of both by a minimum or a maximum; the sizes are Chrome's.
+#[test]
+fn aspect_ratio_items_and_what_is_in_and_around_them() {
+    use StyleValue::{Number as N, Str as S};
+    /// A view, or an image of a natural size, and what is in it.
+    struct Node(
+        Option<(f32, f32)>,
+        Vec<(&'static str, StyleValue<'static>)>,
+        Vec<Node>,
+    );
+    fn add(ops: &mut Vec<Op>, next: &mut NodeId, parent: NodeId, node: &Node) {
+        let Node(image, style, children) = node;
+        let id = *next;
+        *next += 1;
+        let tag = image.map_or(Tag::View, |_| Tag::Image);
+        ops.push(Op::Create { id, tag });
+        ops.push(style_op(id, style));
+        if let Some((width, height)) = *image {
+            let source = ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(width, height)),
+                scales: ImageScales::NONE,
+                data: None,
+            };
+            let prop = Prop::Source(Some(source));
+            ops.push(Op::SetProp { id, prop });
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+        for child in children {
+            add(ops, next, id, child);
+        }
+    }
+    let check = |what: &str, node: Node, sizes: &[(f32, f32)]| {
+        let mut c = core();
+        let (mut ops, mut next) = (Vec::new(), 2);
+        add(&mut ops, &mut next, ROOT_ID, &node);
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let got: Vec<_> = (2..next)
+            .map(|id| {
+                frame_of(&batch, id).map_or((0.0, 0.0), |f| (f.size.width.0, f.size.height.0))
+            })
+            .collect();
+        assert_eq!(got, sizes, "{what}");
+    };
+    let view = |style: &[_], children| Node(None, style.to_vec(), children);
+    let image = |size, style: &[_]| Node(Some(size), style.to_vec(), Vec::new());
+    let fill = [("width", S("100%")), ("height", S("100%"))];
+    let of = |width, height| view(&[("width", N(width)), ("height", N(height))], vec![]);
+    let row = |children| {
+        let style = [
+            ("flexDirection", S("row")),
+            ("width", N(200.0)),
+            ("alignItems", S("center")),
+        ];
+        view(&style, children)
+    };
+    let column = |child| {
+        let style = [
+            ("height", N(200.0)),
+            ("alignItems", S("flex-start")),
+            ("alignSelf", S("flex-start")),
+        ];
+        view(&style, vec![child])
+    };
+    let ratio = |r| ("aspectRatio", N(r));
+    let (flex, auto) = (("flex", N(1.0)), ("minHeight", S("auto")));
+    let shrink = ("flexShrink", N(1.0));
+
+    // Percentages are of the height the ratio gives.
+    let photo = image((200.0, 100.0), &fill);
+    check(
+        "a thumbnail",
+        row(vec![view(&[("width", N(48.0)), ratio(1.0)], vec![photo])]),
+        &[(200.0, 48.0), (48.0, 48.0), (48.0, 48.0)],
+    );
+    check(
+        "a view that fills",
+        row(vec![view(
+            &[("width", N(48.0)), ratio(2.0)],
+            vec![view(&fill, vec![])],
+        )]),
+        &[(200.0, 24.0), (48.0, 24.0), (48.0, 24.0)],
+    );
+    let half = view(&[("width", N(10.0)), ("height", S("50%"))], vec![]);
+    check(
+        "half of a grown item",
+        row(vec![view(&[flex, ratio(2.0)], vec![half])]),
+        &[(200.0, 100.0), (200.0, 100.0), (10.0, 50.0)],
+    );
+    check(
+        "all of a shrunk item",
+        row(vec![view(
+            &[("width", N(400.0)), shrink, ratio(2.0)],
+            vec![view(&fill, vec![])],
+        )]),
+        &[(200.0, 100.0), (200.0, 100.0), (200.0, 100.0)],
+    );
+
+    // `minHeight: "auto"`: content makes a view taller, but neither an image
+    // nor a box that clips, nor where it is sized by the item.
+    let tall = [flex, auto, ratio(5.0)];
+    check(
+        "tall content",
+        row(vec![view(&tall, vec![of(3.0, 90.0)])]),
+        &[(200.0, 90.0), (200.0, 90.0), (3.0, 90.0)],
+    );
+    check(
+        "an image",
+        row(vec![image(
+            (30.0, 90.0),
+            &[("width", N(300.0)), shrink, auto, ratio(5.0)],
+        )]),
+        &[(200.0, 40.0), (200.0, 40.0)],
+    );
+    check(
+        "tall content clipped",
+        row(vec![view(
+            &[flex, auto, ratio(5.0), ("overflow", S("hidden"))],
+            vec![of(3.0, 90.0)],
+        )]),
+        &[(200.0, 40.0), (200.0, 40.0), (3.0, 90.0)],
+    );
+    let photo = [("width", S("100%")), ("height", S("50%"))];
+    check(
+        "half an item of an image",
+        row(vec![view(&tall, vec![image((30.0, 90.0), &photo)])]),
+        &[(200.0, 40.0), (200.0, 40.0), (200.0, 20.0)],
+    );
+    check(
+        "a share of the item",
+        row(vec![view(&tall, vec![view(&[flex], vec![of(3.0, 90.0)])])]),
+        &[(200.0, 40.0), (200.0, 40.0), (200.0, 40.0), (3.0, 90.0)],
+    );
+    check(
+        "an image as wide as an item in a column",
+        column(view(
+            &[
+                ("height", S("50%")),
+                ("flexGrow", N(1.0)),
+                ("minWidth", S("auto")),
+                ratio(0.5),
+            ],
+            vec![image((200.0, 100.0), &fill)],
+        )),
+        &[(50.0, 200.0), (100.0, 200.0), (100.0, 200.0)],
+    );
+
+    // A column as wide as its content is as wide as the item before it is
+    // flexed, and a percentage is of that.
+    check(
+        "a percentage maximum",
+        column(view(
+            &[flex, ("maxWidth", S("50%")), ratio(2.0)],
+            vec![of(40.0, 3.0)],
+        )),
+        &[(40.0, 200.0), (20.0, 200.0), (40.0, 3.0)],
+    );
+    check(
+        "no maximum",
+        column(view(&[flex, ratio(2.0)], vec![of(40.0, 3.0)])),
+        &[(40.0, 200.0), (400.0, 200.0), (40.0, 3.0)],
+    );
+    check(
+        "padding",
+        column(view(
+            &[flex, ("padding", N(6.0)), ratio(2.0)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(24.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+    check(
+        "a height that shrinks",
+        column(view(
+            &[("height", N(400.0)), shrink, ratio(2.0)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(800.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
+    );
+
+    // Of a size across with a minimum or a maximum, the ratio is of what
+    // they leave: for the item, and for the container it is in.
+    let around = |child| {
+        let style = [("width", N(240.0)), ("alignSelf", S("flex-start"))];
+        view(&style, vec![child])
+    };
+    let (wide, most) = (("width", N(640.0)), ("maxWidth", N(150.0)));
+    let held = [wide, ("maxWidth", S("100%")), ratio(1.5)];
+    check(
+        "a width held to its maximum",
+        around(view(&held, vec![view(&fill, vec![])])),
+        &[(240.0, 160.0), (240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "an image held to its maximum",
+        around(image((30.0, 90.0), &held)),
+        &[(240.0, 160.0), (240.0, 160.0)],
+    );
+    check(
+        "a percentage held to its maximum",
+        around(view(
+            &[("width", S("100%")), most, ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a width held to its minimum",
+        around(view(
+            &[("width", N(90.0)), ("minWidth", N(150.0)), ratio(1.5)],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of the content box",
+        around(view(
+            &[
+                wide,
+                most,
+                ("boxSizing", S("content-box")),
+                ("padding", N(10.0)),
+                ratio(1.5),
+            ],
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 120.0), (170.0, 120.0), (3.0, 3.0)],
+    );
+    check(
+        "a maximum of an item with no basis",
+        around(view(&[wide, most, flex, ratio(1.5)], vec![of(3.0, 3.0)])),
+        &[(240.0, 100.0), (150.0, 100.0), (3.0, 3.0)],
+    );
+    // Nor is what the ratio has no say in taken from them.
+    let margin = ("margin", N(5.0));
+    let far = [wide, ("maxWidth", N(640.0)), ("maxHeight", N(90.0))];
+    check(
+        "a maximum height, with margins",
+        around(view(
+            &[&far[..], &[flex, margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 100.0), (640.0, 90.0), (3.0, 3.0)],
+    );
+    let least = [("width", N(40.0)), ("minWidth", N(150.0))];
+    let basis = [("flexGrow", N(1.0)), ("flexBasis", N(60.0))];
+    check(
+        "a basis, with margins",
+        around(view(
+            &[&least[..], &basis, &[margin, ratio(2.0)]].concat(),
+            vec![of(3.0, 3.0)],
+        )),
+        &[(240.0, 70.0), (150.0, 60.0), (3.0, 3.0)],
+    );
+    let style = [
+        ("flexDirection", S("row")),
+        ("height", N(100.0)),
+        ("alignSelf", S("flex-start")),
+    ];
+    let held = [("height", N(640.0)), ("maxHeight", S("100%")), ratio(1.5)];
+    check(
+        "a height held to its maximum in a row",
+        view(&style, vec![view(&held, vec![view(&fill, vec![])])]),
+        &[(150.0, 100.0), (150.0, 100.0), (150.0, 100.0)],
+    );
+}
+
+/// A container sized by its items holds each to its maximum, however it is
+/// measured: a row that wraps is as tall as the lines it lays out
+/// (nsh#7750). The sizes are Chrome's.
+#[test]
+fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
+    use StyleValue::{Number as N, Str as S};
+    type Props<'a> = &'a [(&'a str, StyleValue<'a>)];
+    fn commit(nodes: &[(NodeId, NodeId, Props<'_>)]) -> MountBatch {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for &(id, parent, style) in nodes {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, style));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap()
+    }
+    // The `y` and the height of a wrapping row, its item (a column around
+    // `inner`), the item on the next line, and what follows the row.
+    let wrapping = |inner: Props<'_>| {
+        let bar = [("width", S("100%")), ("height", N(50.0))];
+        let batch = commit(&[
+            (2, ROOT_ID, &[("width", N(600.0))]),
+            (
+                3,
+                2,
+                &[("flexDirection", S("row")), ("flexWrap", S("wrap"))],
+            ),
+            (4, 3, &[("width", S("100%")), ("maxWidth", N(320.0))]),
+            (5, 4, inner),
+            (6, 3, &bar),
+            (7, 2, &bar),
+        ]);
+        [3, 4, 6, 7].map(|id| {
+            let frame = frame_of(&batch, id).unwrap();
+            (frame.origin.y.0, frame.size.height.0)
+        })
+    };
+    let max = ("maxHeight", N(320.0));
+    let expected = [(0.0, 370.0), (0.0, 320.0), (320.0, 50.0), (370.0, 50.0)];
+    let ratio = ("aspectRatio", N(0.75));
+    assert_eq!(wrapping(&[("width", S("100%")), max, ratio]), expected);
+    assert_eq!(wrapping(&[("height", N(427.0)), max]), expected);
+    let grown = [("height", N(427.0)), ("flexGrow", N(1.0)), max];
+    assert_eq!(wrapping(&grown), expected);
+
+    let rigid = [("height", N(427.0)), max, ("marginTop", N(8.0))];
+    let expected = [(0.0, 378.0), (0.0, 328.0), (328.0, 50.0), (378.0, 50.0)];
+    assert_eq!(wrapping(&rigid), expected);
+
+    // The width of a row as wide as its items, in a column 600 wide: each
+    // item's style, and how wide what it holds is.
+    let fitted = |items: &[(Props<'_>, f32)]| {
+        let held: Vec<_> = items
+            .iter()
+            .map(|(_, width)| [("width", N(*width)), ("height", N(20.0))])
+            .collect();
+        let row = [("flexDirection", S("row")), ("alignSelf", S("flex-start"))];
+        let mut nodes: Vec<(NodeId, NodeId, Props<'_>)> =
+            vec![(2, ROOT_ID, &[("width", N(600.0))]), (3, 2, &row)];
+        for (i, ((style, _), held)) in items.iter().zip(&held).enumerate() {
+            let id = 4 + 2 * i as NodeId;
+            nodes.push((id, 3, style));
+            nodes.push((id + 1, id, held));
+        }
+        frame_of(&commit(&nodes), 3).unwrap().size.width.0
+    };
+    let (wide, narrow) = (("width", N(400.0)), ("maxWidth", N(100.0)));
+    let (shrink, margin) = (("flexShrink", N(1.0)), ("marginLeft", N(8.0)));
+    assert_eq!(fitted(&[(&[wide, narrow], 10.0)]), 100.0);
+    assert_eq!(fitted(&[(&[wide, narrow, margin], 10.0)]), 108.0);
+    // One that shrinks keeps its margin beside its maximum.
+    let text = [shrink, ("maxWidth", N(300.0)), margin];
+    assert_eq!(fitted(&[(&text, 297.0)]), 305.0);
+    // One that grows from a basis and does not shrink counts for its basis,
+    // whichever item has the maximum.
+    let grown = [("flexBasis", N(200.0)), ("flexGrow", N(1.0))];
+    let held = [grown[0], grown[1], ("maxWidth", N(300.0))];
+    assert_eq!(fitted(&[(&held, 100.0)]), 200.0);
+    let beside = [("maxWidth", N(120.0))];
+    assert_eq!(fitted(&[(&grown, 100.0), (&beside, 80.0)]), 280.0);
+    // An item out of the flow has no part in it.
+    let aside = [("position", S("absolute")), ("maxWidth", N(240.0))];
+    let basis = [("flexBasis", N(200.0)), shrink];
+    let alone = fitted(&[(&basis, 100.0)]);
+    assert_eq!(fitted(&[(&basis, 100.0), (&aside, 10.0)]), alone);
+
+    // A maximum that is a percentage of a height the content gives is none.
+    let grid = [
+        ("display", S("grid")),
+        ("gridTemplateRows", S("400px")),
+        ("alignItems", S("flex-start")),
+    ];
+    let batch = commit(&[
+        (2, ROOT_ID, &grid),
+        (3, 2, &[]),
+        (4, 3, &[("height", N(100.0)), ("maxHeight", S("50%"))]),
+    ]);
+    let heights = [3, 4].map(|id| frame_of(&batch, id).unwrap().size.height.0);
+    assert_eq!(heights, [100.0, 100.0]);
 }

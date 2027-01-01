@@ -520,7 +520,7 @@ fn packable(name: &str) -> bool {
                 | "tooltip"
                 | "dragPreview"
                 | "canDrop"
-                | "selectionMenu"
+                | "contextMenu"
                 | "panActivation"
         )
 }
@@ -644,7 +644,7 @@ struct Compiler<'a, 's> {
 }
 
 /// Whether `e` is `import.meta.url`.
-fn is_import_meta_url(e: &Expression<'_>) -> bool {
+pub(crate) fn is_import_meta_url(e: &Expression<'_>) -> bool {
     let Expression::StaticMemberExpression(m) = e else {
         return false;
     };
@@ -2671,7 +2671,7 @@ mod tests {
         .into();
         assert!(runtime.contains("tooltip"));
         assert!(compiler.contains("ref"));
-        assert!(set_prop.contains("selectionMenu") && set_prop.contains("panActivation"));
+        assert!(set_prop.contains("contextMenu") && set_prop.contains("panActivation"));
         for name in &compiler {
             assert!(
                 runtime.contains(name),

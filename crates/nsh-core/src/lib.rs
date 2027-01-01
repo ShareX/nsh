@@ -82,6 +82,9 @@ pub mod svg;
 #[path = "svg_off.rs"]
 pub mod svg;
 #[doc(hidden)]
+#[cfg(any(windows, test))]
+pub mod system_proxy;
+#[doc(hidden)]
 pub mod words;
 
 /// Expanded by `asset!`/`assets!` for an SVG file: fails the build when the
@@ -206,9 +209,9 @@ pub use crate::{
     input::FocusDirection,
     keyboard::{KeyCapture, KeyEvent},
     mount::{
-        AudioSession, HeroLink, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        AudioSession, FrameCarry, HeaderHeightsSource, HeroLink, ImageOptions, InputConfig,
+        ModalConfig, MountBatch, MountItem, NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig,
+        ScrollBehavior, StickyCell, VideoProps, ViewKind, WebProps,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
@@ -231,7 +234,7 @@ pub use crate::{
         AccessibilityRole, AccessibilityState, AccessibilityValue, Checked, EdgeInsets,
         GestureValues, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, LiveRegion,
         PanActivation, PanDirection, PanEdge, PointerEvents, Ripple, ScrollEdge, ScrollEdgeElement,
-        ViewProps,
+        TabAfter, ViewProps,
     },
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,

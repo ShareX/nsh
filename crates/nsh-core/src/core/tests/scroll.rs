@@ -291,6 +291,49 @@ fn right_to_left_scroll_content_holds_its_trailing_padding_once() {
     assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
 }
 
+/// A scroll view's content extent holds the borders on both sides, as the
+/// view it scrolls in does: content as long as the padding box does not
+/// scroll, and longer content scrolls until its end meets the border's
+/// inner edge.
+#[test]
+fn scroll_content_holds_its_trailing_border() {
+    for horizontal in [false, true] {
+        let (main, cross) = if horizontal {
+            ("width", "height")
+        } else {
+            ("height", "width")
+        };
+        let bordered = vec![style_op(
+            2,
+            &[
+                (main, StyleValue::Number(236.0)),
+                (cross, StyleValue::Number(100.0)),
+                ("borderTopWidth", StyleValue::Number(2.0)),
+                ("borderRightWidth", StyleValue::Number(12.0)),
+                ("borderBottomWidth", StyleValue::Number(12.0)),
+                ("borderLeftWidth", StyleValue::Number(2.0)),
+            ],
+        )];
+        let size = |main: f32| {
+            if horizontal {
+                size_pt(main, 100.0)
+            } else {
+                size_pt(100.0, main)
+            }
+        };
+        let mut c = padded_scroll(horizontal, 222.0, bordered);
+        let batch = c.commit().unwrap();
+        assert_eq!(scroll_content_size(&batch, 2), Some(size(236.0)));
+
+        apply(
+            &mut c,
+            vec![style_op(3, &[(main, StyleValue::Number(500.0))])],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scroll_content_size(&batch, 2), Some(size(514.0)));
+    }
+}
+
 /// An absolutely positioned child reaches the extent with its own box,
 /// without the end padding that follows the content in flow, as in CSS: a
 /// child 50 points long 300 points into the padding box ends the content
@@ -1133,6 +1176,138 @@ fn right_to_left_horizontal_scrolls() {
     )));
 }
 
+/// A right-to-left horizontal scroll view opens where the app says, its
+/// `contentOffset` or a scroll asked for as it mounts, and at its right end
+/// otherwise.
+#[test]
+fn a_right_to_left_scroll_view_opens_at_its_content_offset() {
+    let to = |x: f32| Command::ScrollTo {
+        x: Points(x),
+        y: Points::ZERO,
+        animated: false,
+    };
+    let offset = Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::ContentOffset(point(Points(30.0), Points::ZERO))),
+    };
+    let asked = Op::Command {
+        id: 2,
+        command: to(30.0),
+    };
+    // Content 516 wide in a view of 236.
+    for (extra, at) in [
+        (None, vec![280.0]),
+        (Some(offset), vec![280.0, 30.0]),
+        (Some(asked), vec![280.0, 30.0]),
+    ] {
+        let mut ops = vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(236.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("direction", StyleValue::Str("rtl")),
+                ("padding", StyleValue::Number(8.0)),
+            ],
+        )];
+        ops.extend(extra);
+        let batch = padded_scroll(true, 500.0, ops).commit().unwrap();
+        let scrolls: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { x, .. },
+                } => Some(x.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolls, at);
+    }
+}
+
+/// Content shorter than a right-to-left horizontal scroll view starts at the
+/// view's right, as a browser's does, as the view and the content change
+/// size, and scrolls only once it is longer.
+#[test]
+fn short_right_to_left_scroll_content_starts_at_the_right() {
+    let sized = |width: f32| {
+        style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(width)),
+                ("height", StyleValue::Number(100.0)),
+                ("direction", StyleValue::Str("rtl")),
+                ("paddingRight", StyleValue::Number(8.0)),
+            ],
+        )
+    };
+    let child = |width: f32| style_op(3, &[("width", StyleValue::Number(width))]);
+    let left = |batch: &MountBatch| frame_of(batch, 3).map(|f| f.origin.x.0);
+    let scrolled = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScrollBy { id: 2, dx, .. } => Some(dx.0),
+            _ => None,
+        })
+    };
+    let mut c = padded_scroll(true, 50.0, vec![sized(236.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(58.0, 100.0)));
+    assert_eq!(left(&batch), Some(236.0 - 8.0 - 50.0));
+    // The view grows, then its content.
+    apply(&mut c, vec![sized(300.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 50.0));
+    assert_eq!(scrolled(&batch), None);
+    apply(&mut c, vec![child(100.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 100.0));
+    assert_eq!(scrolled(&batch), None);
+    // Past the view, it keeps the distance from its right end: what it is
+    // longer by lies to the left.
+    apply(&mut c, vec![child(400.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(0.0));
+    assert_eq!(scrolled(&batch), Some(108.0));
+    // And back: a platform clamps its offset to the content, so it scrolls
+    // while the content is still long.
+    apply(&mut c, vec![child(50.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 50.0));
+    let order: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::ScrollBy { id: 2, dx, .. } => Some(("by", dx.0)),
+            MountItem::ScrollContent { id: 2, size } => Some(("content", size.width.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [("by", -108.0), ("content", 58.0)]);
+
+    // In a view that can zoom, the content lies in its own width, centered
+    // by the platform or not: zoom would scale the room beside it.
+    let set = |prop| Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(prop),
+    };
+    for center in [false, true] {
+        let zoom = set(ScrollProp::MaxZoom(3.0));
+        let centered = set(ScrollProp::CenterContent(center));
+        let mut c = padded_scroll(true, 50.0, vec![sized(236.0), zoom, centered]);
+        let batch = c.commit().unwrap();
+        let content = scroll_content_size(&batch, 2).unwrap();
+        assert_eq!(content.width, px(58.0), "centered: {center}");
+        assert_eq!(left(&batch), Some(0.0), "centered: {center}");
+        // It starts at the right once the view cannot zoom, and back.
+        apply(&mut c, vec![set(ScrollProp::MaxZoom(1.0))]);
+        let batch = c.commit().unwrap();
+        assert_eq!(left(&batch), Some(236.0 - 8.0 - 50.0), "centered: {center}");
+        apply(&mut c, vec![set(ScrollProp::MaxZoom(3.0))]);
+        assert_eq!(left(&c.commit().unwrap()), Some(0.0), "centered: {center}");
+    }
+}
+
 #[test]
 fn host_foreground_is_inherited_without_resizing_the_viewport() {
     use crate::{element::AdaptiveColor, platform::Appearance};
@@ -1237,6 +1412,50 @@ fn nearest_keeps_the_viewport_inside_a_longer_view() {
     c.set_scroll_offset(2, point(px(0.0), px(600.0)), u32::MAX);
     c.apply(nearest_into_view()).unwrap();
     assert_eq!(scrolls_of_scroll_view(&mut c), vec![520.0]);
+}
+
+/// `"nearest"` brings a view between the bars the content insets keep room
+/// for, and leaves one that is there; the other alignments go to the edges
+/// of the viewport. The browser host keeps no room for them.
+#[test]
+fn nearest_keeps_clear_of_the_content_insets() {
+    let around = |os, height| {
+        let mut c = scroll_around_view(400.0, height);
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Scroll(crate::ops::ScrollProp::ContentInset(EdgeInsets {
+                top: px(60.0),
+                bottom: px(80.0),
+                ..EdgeInsets::default()
+            })),
+        })
+        .unwrap();
+        c.commit().unwrap();
+        c
+    };
+    let from = |c: &mut Core<FakeEngine>, y: f32| {
+        c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+        c.apply(nearest_into_view()).unwrap();
+        scrolls_of_scroll_view(c)
+    };
+    // The view is from 420 to 450, the viewport 300 tall: 160 are clear.
+    let mut c = around(crate::platform::Os::MacOs, 30.0);
+    assert_eq!(from(&mut c, 0.0), vec![230.0]);
+    assert_eq!(from(&mut c, 200.0), vec![230.0]);
+    assert_eq!(from(&mut c, 230.0), Vec::<f32>::new());
+    assert_eq!(from(&mut c, 360.0), Vec::<f32>::new());
+    assert_eq!(from(&mut c, 400.0), vec![360.0]);
+    let mut c = around(crate::platform::Os::Web, 30.0);
+    assert_eq!(from(&mut c, 0.0), vec![150.0]);
+    assert_eq!(from(&mut c, 400.0), Vec::<f32>::new());
+    // Taller than what is clear: it stays while it covers that.
+    let mut c = around(crate::platform::Os::MacOs, 200.0);
+    assert_eq!(from(&mut c, 380.0), Vec::<f32>::new());
+    assert_eq!(from(&mut c, 0.0), vec![360.0]);
 }
 
 /// `reveal` starts from where the commit's earlier scroll commands
@@ -2614,7 +2833,7 @@ fn a_resize_does_not_anchor_virtual_spacers_or_offscreen_rows() {
 /// scroll view keeps it in place through the drag and the commit after it.
 #[test]
 fn a_scroll_view_keeps_what_it_shows_through_a_resize() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -2774,7 +2993,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
 
     // Part 1: recreating a Text inside an `items-baseline` row above the
     // viewport (in OVERSCAN) when real baseline differs from the `"x"` sample.
-    let mut c = Core::new(FallbackBaselineEngine, size_pt(320.0, 200.0));
+    let mut c = Core::any(FallbackBaselineEngine, size_pt(320.0, 200.0));
     apply(
         &mut c,
         vec![
@@ -2887,7 +3106,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
     // Part 2: inserting a wrapping Text in OVERSCAN above the viewport whose
     // real wrapped height differs from `estimate_text` matches culling off.
     let run_wrap = |culling: bool| -> f32 {
-        let mut c = Core::new(
+        let mut c = Core::any(
             WordsEngine {
                 greedy: true,
                 ..WordsEngine::default()
@@ -2977,7 +3196,7 @@ fn inserting_culled_text_in_overscan_above_viewport_does_not_scroll() {
 /// from its committed estimate still anchors visible content via `ScrollBy`.
 #[test]
 fn scrolling_to_previously_committed_culled_text_still_anchors() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -3072,7 +3291,7 @@ fn scrolling_to_previously_committed_culled_text_still_anchors() {
 #[test]
 fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
     let run = |culling: bool| -> f32 {
-        let mut c = Core::new(
+        let mut c = Core::any(
             WordsEngine {
                 greedy: true,
                 ..WordsEngine::default()
@@ -3197,7 +3416,7 @@ fn resize_with_new_culled_text_in_overscan_anchors_only_for_resize() {
 /// does not double-scroll.
 #[test]
 fn edge_pinned_scroll_keeps_offset_in_sync_when_round_two_reconciles_anchor() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         WordsEngine {
             greedy: true,
             ..WordsEngine::default()
@@ -5035,4 +5254,55 @@ fn a_batch_without_scroll_by_sends_the_scroll_of_a_list_in_the_viewport_last() {
     let batch = c.commit().unwrap();
     // The header and 15 rows of 50 are above the row.
     assert_eq!(page_scrolls(&batch).last(), Some(&(true, 850.0)));
+}
+
+/// Where a scroll the core sent lands moves along with the `ScrollBy`s
+/// after it: one that ends there landed, one that ends elsewhere is where
+/// the user took it, and the end of a scroll before it says nothing.
+#[test]
+fn a_scroll_lands_where_the_scrolls_after_it_move_its_end() {
+    let command = |c: &mut Core<FakeEngine>, command: Command| {
+        c.apply(Op::Command { id: 2, command }).unwrap();
+        c.commit();
+    };
+    let to = |y: f32| Command::ScrollTo {
+        x: px(0.0),
+        y: px(y),
+        animated: true,
+    };
+    let by = |dy: f32| Command::ScrollBy {
+        x: px(0.0),
+        y: px(dy),
+    };
+    let at = |y: f32| crate::geometry::point(px(0.0), px(y));
+    let mut c = padded_scroll(false, 900.0, Vec::new());
+    c.apply(Op::Listen {
+        id: 2,
+        event: EventKind::ScrollEnd,
+        enabled: true,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(c.scroll_landed(2, at(0.0)), None, "nothing was sent");
+
+    command(&mut c, to(200.0));
+    assert_eq!(c.scroll_landed(2, at(10.0)), None, "not applied yet");
+    c.set_scroll_offset(2, at(0.0), 1);
+    assert_eq!(c.scroll_landed(2, at(200.0)), Some(true));
+    assert_eq!(c.scroll_landed(2, at(150.0)), Some(false));
+
+    // On its way, the platform may have applied it or not.
+    command(&mut c, by(30.0));
+    assert_eq!(c.scroll_landed(2, at(200.0)), Some(true));
+    assert_eq!(c.scroll_landed(2, at(230.0)), Some(true));
+    c.set_scroll_offset(2, at(40.0), 2);
+    assert_eq!(c.scroll_landed(2, at(200.0)), Some(false));
+    assert_eq!(c.scroll_landed(2, at(230.0)), Some(true));
+
+    // The next one starts over.
+    command(&mut c, to(100.0));
+    assert_eq!(c.scroll_landed(2, at(230.0)), None);
+    c.set_scroll_offset(2, at(230.0), 3);
+    assert_eq!(c.scroll_landed(2, at(230.0)), Some(false));
+    assert_eq!(c.scroll_landed(2, at(100.0)), Some(true));
 }

@@ -278,10 +278,11 @@ fn rust_files(name: &str, id: &str, source: Option<&Path>) -> Vec<(&'static str,
 /// for `src/main.rs`, with features chosen so `cargo run` runs the Rust root
 /// without linking QuickJS. Its own workspace, so an app inside another
 /// project builds on its own.
-/// A crate of a TSX app (not `desktop`) takes `nsh-base` without its default
-/// features: they would turn on the editors, charts, terminal and highlighting
-/// in every release runner, whatever the bundle reaches (#4781). A crate
-/// whose Rust code makes one of them names it: `features = ["editor"]`.
+/// Both templates take `nsh-base` without its default features: they would
+/// otherwise compile and link the editors, charts, terminal and syntax
+/// highlighting (~150k LOC + Oniguruma C build) even for apps that never use
+/// them (#4781). A crate whose Rust code uses one enables it explicitly:
+/// `features = ["editor"]`.
 fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let dep = |name: &str, extra: &str| match source {
@@ -293,14 +294,7 @@ fn manifest(package: &str, source: Option<&Path>, desktop: bool) -> String {
         None => format!("{{ version = {version:?}{extra} }}"),
     };
     let core = dep("nsh-core", "");
-    let base = dep(
-        "nsh-base",
-        if desktop {
-            ""
-        } else {
-            ", default-features = false"
-        },
-    );
+    let base = dep("nsh-base", ", default-features = false");
     let mut manifest = format!(
         r#"[package]
 name = {package:?}
@@ -528,6 +522,16 @@ fn migrate_tsconfig(dir: &Path) {
 /// written.
 pub(crate) fn tsconfig_extends_nsh(dir: &Path) -> bool {
     fs::read_to_string(dir.join("tsconfig.json")).is_ok_and(|text| text.contains(TSCONFIG_BASE))
+}
+
+/// Whether an earlier command wrote the declarations of the app whose entry
+/// is `entry`: its `.nsh/tsconfig.json`, written after `.nsh/types`
+/// ([`write_types_for`]).
+pub(crate) fn has_types(entry: &Path) -> bool {
+    dunce::canonicalize(entry)
+        .ok()
+        .and_then(|entry| entry.parent().map(|dir| dir.join(TSCONFIG_BASE).is_file()))
+        .unwrap_or(false)
 }
 
 /// Removes the files under `dir` (inside `types`) that are not among
@@ -852,20 +856,22 @@ mod tests {
                 "{local}"
             );
             assert!(!local.contains(&format!("{version:?}")), "{local}");
-            // A TSX app's crate keeps `nsh package` trimming the runner.
-            assert_eq!(
+            // Both templates keep `nsh-base` trimmed until an app opts into
+            // optional heavy parts (`editor`, `rich-editor`, `plot`, etc.).
+            assert!(
                 local.contains("nsh-base\", default-features = false }"),
-                !desktop,
                 "{local}"
             );
         }
-        assert!(
-            manifest("app", None, false).contains(&format!(
-                "nsh-base = {{ version = {version:?}, default-features = false }}"
-            )),
-            "{}",
-            manifest("app", None, false)
-        );
+        for desktop in [true, false] {
+            assert!(
+                manifest("app", None, desktop).contains(&format!(
+                    "nsh-base = {{ version = {version:?}, default-features = false }}"
+                )),
+                "{}",
+                manifest("app", None, desktop)
+            );
+        }
         // Only a checkout, and only for apps with crates.
         let dir = directory("not-a-checkout");
         let error = init(&dir.join("app"), None, Template::Mixed, Some(&dir))

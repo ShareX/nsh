@@ -227,6 +227,15 @@ selectable: the app shows its own menu with `Menu.popup`. On Windows, that menu'
 the selection, beside the app's own items for what is selected. Without a listener, the platform's edit menu opens
 (Copy and Select All).
 
+`contextMenu` replaces the selection menu with the app's `MenuItem`s when set, on the phones and the desktops: the
+system's own items are not merged in, and an empty list shows no menu, for an app that draws its own bar of actions
+over `onSelectionChange`'s `pageBounds` while the highlight, the handles, copying, `clearSelection()`, `selectAll()`
+and `onSelectionChange` stay. Unset leaves the platform's own menu. The `copy` and `selectAll` roles keep the platform's
+labels and act on that selection; other roles, submenus, shortcuts and check marks are left out. Unlike `TextView`'s
+`contextMenu={[]}`, which leaves right clicks to the platform, this empty list opens no menu. In Rust it is
+`.context_menu(vec![..])` (empty: `.context_menu(Vec::new())`; unset: `.context_menu(None)` or not set). On the web the
+browser keeps its own menu.
+
 An [`Input`](./input.md)'s `onSelectionChange` is its own: the caret and selection in its text (`{ start, end }`).
 
 ## How a selection is made
@@ -260,7 +269,8 @@ punctuation after it (a sentence's `foo.`) stays out, and so do operators (`a=b`
   code) marks the later parts with `.continues_text(true)`; a copy then gives the line whole, with no line break where
   it was cut, and a triple click selects all of its parts. [`DiffView`](./diff-view.md) does this for its wrapped lines.
 - **Lists**: in a virtualized [List](./list.md), a selection covers the rows that are mounted; rows recycled out of
-  view leave it.
+  view leave it. After Select All, rows that come into view are selected too. Every other scrolled page, `<Each>` rows
+  included, is selected and copied whole, the parts far out of view too.
 
 ## Related
 

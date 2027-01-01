@@ -46,6 +46,11 @@ pub(crate) fn go_offline(app_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether this command builds with no network ([`go_offline`]).
+pub(crate) fn is_offline() -> bool {
+    OFFLINE.get().is_some()
+}
+
 /// The configuration of the vendored sources in `dir`, made to name `dir`
 /// where it is now: a vendored directory moved or checked out elsewhere
 /// (a build sandbox) still works.
@@ -64,7 +69,7 @@ fn config_in(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     if std::fs::write(&path, &pointed).is_ok() {
         return Ok(Some(path));
     }
-    let temp = std::env::temp_dir().join(format!("nsh-vendor-{}.toml", std::process::id()));
+    let temp = crate::temp::dir("vendor")?.join("config.toml");
     std::fs::write(&temp, &pointed).with_context(|| format!("write {}", temp.display()))?;
     Ok(Some(temp))
 }

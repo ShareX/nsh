@@ -23,6 +23,10 @@ crypto = ["quickjs-jit-stdlib/crypto"]
 # it, and with no host transport, the constructor throws
 # ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
 websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util"]
+# Route optional standard modules (`zlib`, `crypto`) through runtime-installed
+# hooks populated by Link Kit release runners (`nsh-*-app`) via linker aliases
+# so `runner_link` dead-strips unused standard modules without recompiling.
+link-gates = []
 
 [dependencies]
 rquickjs.workspace = true
@@ -69,10 +73,6 @@ rustls = { workspace = true, optional = true }
 # module (nsh-core). On Android the host initializes it over JNI.
 rustls-platform-verifier = { workspace = true, optional = true }
 
-# The browser uses the same QuickJS and portable standard library.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom-stdlib.workspace = true
-
 [dev-dependencies]
 # The declarations tests read the specs' text (nsh-core `declarations`).
 nsh-core = { workspace = true, features = ["declarations"] }
@@ -81,6 +81,6 @@ flate2.workspace = true
 zstd.workspace = true
 # The typed API check reads the crate's public API.
 syn = { workspace = true, features = ["visit"] }
-nsh-base = { workspace = true, features = ["editor", "highlight", "plot", "rich-editor", "term"] }
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 # The named time zones' data, as the toolchain packs it (`nsh_i18n::zones`).
 nsh-i18n = { workspace = true, features = ["build"] }

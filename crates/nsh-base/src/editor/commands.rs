@@ -291,6 +291,22 @@ fn visual_column(text: &str, tab: usize) -> usize {
     })
 }
 
+/// Whether the `close` after `inner` ends a comment that starts in `inner`,
+/// after another one has ended there, as in ` a */ x /* b `. Read from the
+/// end, so that a `close` that ends no comment (`"**/*.ts"`) does not count.
+fn ends_second_comment(inner: &str, open: &str, close: &str) -> bool {
+    let mut depth = 1;
+    let mut parts = inner.rsplit(close).peekable();
+    while let Some(part) = parts.next() {
+        let opens = part.matches(open).count();
+        if opens >= depth {
+            return parts.peek().is_some();
+        }
+        depth = depth - opens + 1;
+    }
+    false
+}
+
 /// Line breaks as the buffer keeps them (`\n`).
 fn normalize(text: &str) -> String {
     if text.contains('\r') {
@@ -374,7 +390,7 @@ impl Editing<'_> {
             SelectAll => self.set_selections(vec![Selection::new(0, self.buffer.len())], 0),
             SelectLine => self.select_lines(),
             SelectWord => self.select_words(),
-            SelectNextOccurrence => self.select_next_occurrence(),
+            SelectNextOccurrence => self.select_occurrence(true),
             SelectAllOccurrences => self.select_all_occurrences(),
             AddCaretAbove => self.add_caret(-1),
             AddCaretBelow => self.add_caret(1),
@@ -420,7 +436,7 @@ impl Editing<'_> {
             TransposeChars => self.transpose(),
             Undo => self.history(true),
             Redo => self.history(false),
-            SelectPreviousOccurrence => self.select_previous_occurrence(),
+            SelectPreviousOccurrence => self.select_occurrence(false),
             SubwordLeft { select } => self.move_each(select, |cx, s| {
                 movement::prev_subword_start(cx.buffer, s.head, cx.language.word_chars)
             }),
@@ -809,35 +825,6 @@ impl Editing<'_> {
         }
         let range = movement::word_range(self.buffer, s.head, self.language.word_chars);
         (!range.is_empty()).then(|| Selection::new(range.start, range.end))
-    }
-
-    fn select_next_occurrence(&mut self) -> Outcome {
-        let primary = self.selections.primary();
-        if primary.is_empty() {
-            let Some(word) = self.word_at(primary) else {
-                return Outcome::Nothing;
-            };
-            let mut all = self.selections.all().to_vec();
-            all[self.selections.primary_index()] = word;
-            return self.set_selections(all, self.selections.primary_index());
-        }
-        let needle = self.buffer.slice(primary.range());
-        let text = self.buffer.text();
-        let selected = |start: usize| {
-            self.selections
-                .all()
-                .iter()
-                .any(|s| s.start() == start && s.end() == start + needle.len())
-        };
-        let from = primary.end();
-        let after = text[from..].match_indices(&needle).map(|(i, _)| from + i);
-        let wrapped = text[..from].match_indices(&needle).map(|(i, _)| i);
-        let Some(start) = after.chain(wrapped).find(|&start| !selected(start)) else {
-            return Outcome::Nothing;
-        };
-        let mut selections = self.selections.clone();
-        selections.push(Selection::new(start, start + needle.len()));
-        self.replace_selections(selections)
     }
 
     fn select_all_occurrences(&mut self) -> Outcome {
@@ -1256,7 +1243,7 @@ impl Editing<'_> {
     }
 
     /// Wraps the selection (a caret: its line's text) in `open` and `close`,
-    /// or unwraps it when it is wrapped.
+    /// or unwraps it when one comment wraps all of it.
     fn toggle_block_comment(&self, plan: &mut Plan, s: Selection, open: &str, close: &str) {
         let range = if s.is_empty() {
             let line = self.buffer.line_of(s.head);
@@ -1265,9 +1252,11 @@ impl Editing<'_> {
             s.range()
         };
         let text = self.buffer.slice(range.clone());
-        if text.len() >= open.len() + close.len() && text.starts_with(open) && text.ends_with(close)
-        {
-            let inner = &text[open.len()..text.len() - close.len()];
+        let inner = text
+            .strip_prefix(open)
+            .and_then(|text| text.strip_suffix(close))
+            .filter(|inner| !ends_second_comment(inner, open, close));
+        if let Some(inner) = inner {
             let lead = open.len() + usize::from(inner.starts_with(' '));
             let trail = close.len() + usize::from(inner.len() > 1 && inner.ends_with(' '));
             plan.edit(range.start..range.start + lead, "");
@@ -1735,6 +1724,20 @@ mod tests {
         t.options.auto_close = false;
         t.insert("(");
         t.assert("fn f(ˇ");
+
+        // `\"` accents in LaTeX and BibTeX leave no stray quote.
+        for (file, typed) in [
+            ("a.tex", r#"G\"odel"#),
+            ("a.tex", r#"G{\"o}del"#),
+            ("a.bib", r#"author = {G{\"o}del},"#),
+            ("a.bib", r#"title = "A","#),
+        ] {
+            let mut t = Test::with(language::language(file), "ˇ");
+            for ch in typed.chars() {
+                t.insert(&ch.to_string());
+            }
+            t.assert(&format!("{typed}ˇ"));
+        }
     }
 
     #[test]
@@ -1989,6 +1992,40 @@ mod tests {
         t.run(Command::SelectAllOccurrences);
         t.assert("«foo» bar «foo»");
         assert_eq!(t.selections.primary().start(), 8);
+    }
+
+    #[test]
+    fn an_occurrence_can_contain_another_caret() {
+        for command in [
+            Command::SelectNextOccurrence,
+            Command::SelectPreviousOccurrence,
+        ] {
+            let mut t = Test::plain("foˇo b foˇo");
+            t.run(command);
+            t.assert("foˇo b «foo»");
+            t.run(command);
+            t.assert("«foo» b «foo»");
+            assert_eq!(t.selections.primary().start(), 0);
+        }
+    }
+
+    #[test]
+    fn selecting_an_occurrence_never_widens_a_selection() {
+        let mut t = Test::plain("ban«ana»");
+        assert_eq!(t.run(Command::SelectNextOccurrence), Outcome::Nothing);
+        t.insert("X");
+        t.assert("banXˇ");
+
+        // An overlapping match can hide one touching a secondary selection.
+        let mut t = Test::plain("«an»ana «ana»");
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«an»«ana» «ana»");
+        assert_eq!(t.selections.primary().start(), 2);
+
+        let mut t = Test::plain("ana«na» «ana»");
+        t.run(Command::SelectPreviousOccurrence);
+        t.assert("«ana»«na» «ana»");
+        assert_eq!(t.selections.primary().start(), 0);
     }
 
     #[test]
@@ -2661,6 +2698,65 @@ mod tests {
 
         let mut t = Test::plain("aˇ");
         assert_eq!(t.run(Command::ToggleBlockComment), Outcome::Nothing);
+    }
+
+    /// Runs both commands that write block comments; HTML and CSS have no
+    /// line comment.
+    #[track_caller]
+    fn assert_block_comment(language: &str, marked: &str, expected: &str) {
+        for command in [Command::ToggleComment, Command::ToggleBlockComment] {
+            let mut t = Test::with(language::language(language), marked);
+            t.run(command);
+            assert_eq!(t.buffer.text(), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn toggle_block_comment_unwraps_one_comment() {
+        assert_block_comment("css", "«/* a */»", "a");
+        assert_block_comment("css", "/* a */ˇ", "a");
+        assert_block_comment("html", "«<!-- <p>\n</p> -->»", "<p>\n</p>");
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_text_between_two_comments() {
+        assert_block_comment("css", "«/* a */ x /* b */»", "/* /* a */ x /* b */ */");
+        assert_block_comment("css", "/* a */ x /* b */ˇ", "/* /* a */ x /* b */ */");
+        assert_block_comment(
+            "html",
+            "«<!-- a -->\n<p>x</p>\n<!-- b -->»",
+            "<!-- <!-- a -->\n<p>x</p>\n<!-- b --> -->",
+        );
+        // An opening delimiter inside the first comment.
+        assert_block_comment(
+            "css",
+            "«/* src/*.css */ x /* b */»",
+            "/* /* src/*.css */ x /* b */ */",
+        );
+        // The second comment has one in it.
+        let mut t = Test::rust("«/* a */ x /* b /* c */ d */»");
+        t.run(Command::ToggleBlockComment);
+        assert_eq!(t.buffer.text(), "/* /* a */ x /* b /* c */ d */ */");
+    }
+
+    #[test]
+    fn toggle_block_comment_twice_restores_the_text() {
+        for (language, text) in [
+            ("rust", "x /* a */ y"),
+            ("rust", "/* a */ x /* b */"),
+            // A closing delimiter that ends no comment.
+            ("typescript", r#"["**/*.ts", "**/*.tsx"]"#),
+            ("fsharp", "List.fold (*) 1 xs"),
+        ] {
+            let language = language::language(language);
+            let (open, close) = language.block_comment.unwrap();
+            let mut t = Test::with(language, &format!("«{text}»"));
+            t.run(Command::ToggleBlockComment);
+            assert_eq!(t.buffer.text(), format!("{open} {text} {close}"));
+            t.selections = Selections::new(vec![Selection::new(0, t.buffer.len())], 0);
+            t.run(Command::ToggleBlockComment);
+            assert_eq!(t.buffer.text(), text);
+        }
     }
 
     #[test]

@@ -13,10 +13,13 @@
 //!   system is dark, black when light (panels don't say their color), and
 //!   painted again when the portal's `color-scheme` changes.
 //! - A primary click is `Activate`: the app's `onClick`, or, without one,
-//!   `ItemIsMenu` asks the panel to open the menu instead. The menu's items
-//!   are chosen through `Event(id, "clicked")` and reported as the menu bar's
-//!   are ([`crate::chrome::choose`]). A panel asking `AboutToShow` for
-//!   the root gets its reply after the app's menu-open handler has run.
+//!   `ItemIsMenu` asks the panel to open the menu instead. On X11, the click
+//!   reports `bounds` estimated from `Activate(x, y)` (or the pointer when a
+//!   panel sends `(0, 0)`) and the monitor's panel struts; on Wayland it is
+//!   `None`. The menu's items are chosen through `Event(id, "clicked")` and
+//!   reported as the menu bar's are ([`crate::chrome::choose`]). A panel asking
+//!   `AboutToShow` for the root gets its reply after the app's menu-open
+//!   handler has run.
 //! - Before a click, a panel on Wayland hands over an XDG activation token
 //!   (`ProvideXdgActivationToken`): it is kept for the app's next window
 //!   activation ([`crate::window::give_activation_token`]), so a window the
@@ -44,7 +47,7 @@ use std::{
 use gtk4::{gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    desktop::{MenuItem, MenuRole, Tray, TrayStatus},
+    desktop::{MenuItem, MenuLabels, MenuRole, Tray, TrayStatus},
 };
 
 use crate::surface::Surface;
@@ -185,12 +188,28 @@ struct Shown {
     /// The loaded icon before painting, per side, if it is a template: it
     /// is painted again when the system's scheme changes.
     templates: Vec<(u32, Vec<u8>)>,
+    /// The menu, to number it again in another language.
+    menu: Arc<[MenuItem]>,
     /// The menu, numbered: entry `n` is `entries[n - 1]`.
     entries: Vec<Entry>,
     revision: u32,
     /// Bumped by each `SetTray`: a late icon load of an earlier tray is
     /// dropped.
     generation: u64,
+}
+
+impl Shown {
+    /// Shows `menu`, its role items labelled as `labels` say. The new
+    /// revision, when the panel has to read the menu again.
+    fn set_menu(&mut self, menu: Arc<[MenuItem]>, labels: &MenuLabels) -> Option<u32> {
+        let entries = number(&menu, labels);
+        let changed = !same_layout(&self.entries, &entries);
+        (self.menu, self.entries) = (menu, entries);
+        changed.then(|| {
+            self.revision += 1;
+            self.revision
+        })
+    }
 }
 
 thread_local! {
@@ -347,7 +366,6 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         return;
     };
     let (app_id, app_name) = crate::notifications::app();
-    let mut entries = Some(number(&tray.menu));
     let update = TRAY.with(|t| {
         let mut t = t.borrow_mut();
         let shown = t.as_mut()?;
@@ -360,11 +378,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         shown.menu_open = tray.menu_open;
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
-        let previous = std::mem::replace(&mut shown.entries, entries.take().unwrap_or_default());
-        let revision = (!same_layout(&previous, &shown.entries)).then(|| {
-            shown.revision += 1;
-            shown.revision
-        });
+        let revision = shown.set_menu(tray.menu.clone(), &surface.chrome.labels.borrow());
         shown.generation = generation;
         Some((std::mem::replace(&mut shown.click, tray.click), revision))
     });
@@ -385,14 +399,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             "XAyatanaNewLabel",
             Some((label.unwrap_or_default(), "").to_variant()),
         );
-        if let Some(revision) = revision {
-            emit(
-                MENU_PATH,
-                MENU_INTERFACE,
-                "LayoutUpdated",
-                Some((revision, 0i32).to_variant()),
-            );
-        }
+        menu_changed(revision);
     } else {
         let bus = if sandboxed() {
             own_bus()
@@ -410,7 +417,6 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             &bus,
             surface,
             tray,
-            entries.take().unwrap_or_default(),
             generation,
             &app_id,
             &app_name,
@@ -420,6 +426,31 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         TRAY.with(|t| *t.borrow_mut() = Some(shown));
     }
     load_icon(surface, tray, generation);
+}
+
+/// The labels of `surface`'s role items changed, with the language it shows.
+pub(crate) fn relabel(surface: &Surface) {
+    let revision = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let shown = t.as_mut()?;
+        if !std::ptr::eq(shown.surface.as_ptr(), surface) {
+            return None;
+        }
+        shown.set_menu(shown.menu.clone(), &surface.chrome.labels.borrow())
+    });
+    menu_changed(revision);
+}
+
+/// Tells the panel to read the menu's new `revision`, if it has one.
+fn menu_changed(revision: Option<u32>) {
+    if let Some(revision) = revision {
+        emit(
+            MENU_PATH,
+            MENU_INTERFACE,
+            "LayoutUpdated",
+            Some((revision, 0i32).to_variant()),
+        );
+    }
 }
 
 /// Whether the app runs in a Flatpak sandbox.
@@ -447,7 +478,6 @@ fn publish(
     bus: &gio::DBusConnection,
     surface: &std::rc::Rc<Surface>,
     tray: &Tray,
-    entries: Vec<Entry>,
     generation: u64,
     app_id: &str,
     app_name: &str,
@@ -534,7 +564,8 @@ fn publish(
         opening: None,
         pixmaps: Vec::new(),
         templates: Vec::new(),
-        entries,
+        menu: tray.menu.clone(),
+        entries: number(&tray.menu, &surface.chrome.labels.borrow()),
         revision: 1,
         generation,
     })
@@ -777,6 +808,7 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             crate::window::give_activation_token(token);
         }
     } else if method == "Activate" || method == "SecondaryActivate" {
+        let activate_xy = params.get::<(i32, i32)>();
         let (surface, click) = TRAY.with(|t| {
             t.borrow()
                 .as_ref()
@@ -786,6 +818,9 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             && let Some(surface) = surface.upgrade()
         {
             let mut payload = vec![("id", PayloadValue::Number(f64::from(click)))];
+            if let Some(bounds) = crate::x11::tray_click_bounds(activate_xy) {
+                payload.push(("bounds", PayloadValue::Bounds(bounds)));
+            }
             // FORK PATCH: #11 (panels send `SecondaryActivate` for a middle click)
             if method == "SecondaryActivate" {
                 payload.push(("kind", PayloadValue::Str("middle".into())));
@@ -808,9 +843,10 @@ fn same_layout(before: &[Entry], after: &[Entry]) -> bool {
             .all(|(a, b)| a.parent == b.parent && a.props == b.props)
 }
 
-/// Numbers `items` for dbusmenu, depth first.
-fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
-    fn walk(items: &[MenuItem], parent: i32, out: &mut Vec<Entry>) {
+/// Numbers `items` for dbusmenu, depth first; `labels` has the labels of
+/// role items without one.
+fn number(items: &[MenuItem], labels: &MenuLabels) -> Vec<Entry> {
+    fn walk(items: &[MenuItem], labels: &MenuLabels, parent: i32, out: &mut Vec<Entry>) {
         for item in items {
             let dict = glib::VariantDict::new(None);
             let mut action = None;
@@ -818,12 +854,14 @@ fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
             match item {
                 MenuItem::Separator => dict.insert("type", "separator"),
                 MenuItem::Action(a) => {
-                    let label = if a.label.is_empty() {
-                        a.role.map(role_label).unwrap_or_default().to_owned()
-                    } else {
-                        a.label.replace('_', "__")
+                    if crate::chrome::unsupported(a.role) {
+                        continue;
+                    }
+                    let label = match a.role {
+                        Some(role) if a.label.is_empty() => labels.label(role),
+                        _ => &a.label,
                     };
-                    dict.insert("label", label);
+                    dict.insert("label", label.replace('_', "__"));
                     dict.insert("enabled", a.enabled);
                     if let Some(checked) = a.checked {
                         dict.insert("toggle-type", "checkmark");
@@ -850,31 +888,13 @@ fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
             });
             let number = out.len() as i32;
             if let Some(children) = children {
-                walk(children, number, out);
+                walk(children, labels, number, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(items, 0, &mut out);
+    walk(items, labels, 0, &mut out);
     out
-}
-
-/// A role's label, for an item that has none.
-fn role_label(role: MenuRole) -> &'static str {
-    match role {
-        MenuRole::Quit => "Quit",
-        MenuRole::Close => "Close",
-        MenuRole::Minimize => "Minimize",
-        MenuRole::Zoom => "Zoom",
-        MenuRole::ToggleFullScreen => "Full Screen",
-        MenuRole::Undo => "Undo",
-        MenuRole::Redo => "Redo",
-        MenuRole::Cut => "Cut",
-        MenuRole::Copy => "Copy",
-        MenuRole::Paste => "Paste",
-        MenuRole::SelectAll => "Select All",
-        _ => "",
-    }
 }
 
 /// Entry `id`'s layout, `depth` levels of children deep (-1: all).
@@ -1215,11 +1235,40 @@ mod tests {
 
     #[test]
     fn layout_changes_ignore_rebound_actions() {
-        let menu = |id, label| number(&vec![action(id, label)].into());
+        let menu = |id, label| number(&[action(id, label)], &MenuLabels::default());
         let original = menu(1, "Open");
         assert!(same_layout(&original, &menu(2, "Open")));
         assert!(!same_layout(&original, &menu(1, "Close")));
         assert!(!same_layout(&original, &[]));
+    }
+
+    #[test]
+    fn role_items_without_a_label_speak_the_app_s_language() {
+        let role = |role, label: &str| match action(0, label) {
+            MenuItem::Action(a) => MenuItem::Action(MenuAction {
+                role: Some(role),
+                ..a
+            }),
+            item => item,
+        };
+        let items = [
+            role(MenuRole::Quit, ""),
+            role(MenuRole::Quit, "Leave"),
+            role(MenuRole::HideOthers, ""),
+        ];
+        let menu = |language| {
+            let labels = MenuLabels::__for_language(language, false).unwrap();
+            number(&items, &labels)
+        };
+        let labels = |entries: &[Entry]| -> Vec<String> {
+            let label = |e: &Entry| glib::VariantDict::new(Some(&e.props)).lookup("label");
+            entries.iter().filter_map(|e| label(e).unwrap()).collect()
+        };
+        let (english, chinese) = (menu("en"), menu("zh-CN"));
+        assert_eq!(labels(&english), ["Quit", "Leave"]);
+        assert_eq!(labels(&chinese), ["退出", "Leave"]);
+        // The panel reads the menu again.
+        assert!(!same_layout(&english, &chinese));
     }
 
     #[test]
@@ -1299,7 +1348,7 @@ mod tests {
             },
         ]
         .into();
-        let entries = number(&items);
+        let entries = number(&items, &MenuLabels::default());
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[3].parent, 3);
         assert_eq!(entries[3].action.map(|a| a.0), Some(8));

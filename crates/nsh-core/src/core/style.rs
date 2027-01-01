@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Whether the platform is told which views have a direction of their own
+/// ([`MountItem::Directions`]). GTK and AppKit alone order Tab by it.
+pub(super) const TELLS_DIRECTION: bool = cfg!(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+));
+
 impl<M: TextEngine> Core<M> {
     /// Pushes the effective taffy style of `key`: the JS style, adjusted
     /// for scroll containers and list cells.
@@ -69,6 +77,7 @@ impl<M: TextEngine> Core<M> {
         }
         if self.layout.set_style(layout, style) {
             self.needs_layout = true;
+            self.selected_texts_changed(key);
         }
     }
 
@@ -136,8 +145,11 @@ impl<M: TextEngine> Core<M> {
             // hide it.
             view.clear_background_images();
         }
-        if key != self.root {
-            self.nodes[key as usize].direction = direction;
+        let node = &mut self.nodes[key as usize];
+        let input = node.kind == Kind::Input;
+        let directed = key != self.root && node.direction != direction;
+        if directed {
+            node.direction = direction;
         }
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
@@ -146,7 +158,6 @@ impl<M: TextEngine> Core<M> {
         // An input always clips: it scrolls its own text, so text taller than
         // its box (a fixed height, a `maxHeight`) stays in it and must not
         // grow the content size of a scroll view around it.
-        let input = self.nodes[key as usize].kind == Kind::Input;
         clip_overflow(&mut layout, view.overflow_hidden || input);
         self.install_style(
             key,
@@ -167,6 +178,9 @@ impl<M: TextEngine> Core<M> {
                 rtl,
             },
         );
+        if directed && TELLS_DIRECTION {
+            self.direction_set(key);
+        }
         Ok(())
     }
 
@@ -357,6 +371,9 @@ impl<M: TextEngine> Core<M> {
         // Clipping decides whether a nowrap line takes its ellipsis.
         let clip_changed = overflow_clip_changed && !node.inline && node.kind == Kind::Text;
         let text_same = text.same(&node.text_style);
+        let font_size_changed = !text_same
+            && (node.text_style.font_size != text.get().font_size
+                || node.text_style.font_size_em != text.get().font_size_em);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
         let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
@@ -378,6 +395,7 @@ impl<M: TextEngine> Core<M> {
             && color_transition(&node.view_style) != color_transition(new_view);
         let transform_plain_changed = !view_same
             && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
+        let hidden_changed = !view_same && node.view_style.hidden != new_view.hidden;
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -386,6 +404,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
+        if hidden_changed {
+            self.selected_texts_changed(key);
+        }
         if transform_plain_changed {
             self.invalidate_parent_column(key);
         }
@@ -439,6 +460,8 @@ impl<M: TextEngine> Core<M> {
             .layout
             .is_some_and(|l| self.layout.displays_none(l));
         if hid_before != hid_after {
+            // The frame of an empty view may stay as it is.
+            self.selected_texts_changed(key);
             if self.nodes[key as usize].subtree_overlays > 0 {
                 self.queue_overlays_in(key, true);
             }
@@ -507,6 +530,9 @@ impl<M: TextEngine> Core<M> {
                 _ if text_changed => self.mark_inheriting_text(key),
                 _ => {}
             }
+        }
+        if font_size_changed {
+            self.font_sized_changed(key);
         }
         // A canvas painting with its view's style (`currentColor` too) sees
         // the change, and the nodes inside take what it passes on now.
@@ -601,6 +627,105 @@ impl<M: TextEngine> Core<M> {
         self.fitted_pending = pending;
     }
 
+    /// The factor applied to text of `size` in the text around `key`.
+    fn enclosing_text_font_multiplier(&self, key: Key, size: Points) -> f32 {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.kind == Kind::Text && !node.inline {
+                return node
+                    .rare()
+                    .paragraph
+                    .font_multiplier(&self.font_scaling, size);
+            }
+            k = node.parent;
+        }
+        self.font_scaling.multiplier(size)
+    }
+
+    fn canvas_natural_size(
+        &self,
+        key: Key,
+        drawing: &crate::canvas::Drawing,
+    ) -> Option<Size<Points>> {
+        let fit = drawing.fit()?;
+        let Some(base) = self.nodes[key as usize].rare().canvas_font_size else {
+            return Some(fit.size);
+        };
+        let size = self.font_size_at(key);
+        let multiplier = self.enclosing_text_font_multiplier(key, Points(size));
+        let raw = size * multiplier / base.0;
+        let scale = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        Some(Size::new(
+            Points(fit.size.width.0 * scale),
+            Points(fit.size.height.0 * scale),
+        ))
+    }
+
+    pub(super) fn sync_canvas_natural_size(
+        &mut self,
+        key: Key,
+        drawing: &crate::canvas::Drawing,
+    ) -> bool {
+        let natural = self.canvas_natural_size(key, drawing);
+        let target = natural.map(|n| LeafContext::Image(Some(n)));
+        let Some(layout) = self.nodes[key as usize].layout else {
+            return false;
+        };
+        let changed = match (self.layout.get_node_context(layout), &target) {
+            (Some(LeafContext::Image(cur)), Some(LeafContext::Image(next))) => cur != next,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.layout.set_node_context(layout, target);
+            self.layout.mark_dirty(layout);
+            self.needs_layout = true;
+            return true;
+        }
+        false
+    }
+
+    /// A moved subtree, a changed font size or a changed text font scale
+    /// can resize every font-sized canvas inside `key`.
+    pub(super) fn font_sized_changed(&mut self, key: Key) {
+        if self.font_sized_readers == 0 || !self.nodes.contains(key as usize) {
+            return;
+        }
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if node.rare().canvas_font_size.is_some() {
+                self.font_sized_pending.push(k);
+            }
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
+        }
+    }
+
+    pub(super) fn sync_font_sized_canvases(&mut self) {
+        let mut pending = std::mem::take(&mut self.font_sized_pending);
+        pending.sort_unstable();
+        pending.dedup();
+        for &key in &pending {
+            let Some(drawing) = self.nodes.get(key as usize).and_then(|n| {
+                n.rare().canvas_font_size?;
+                n.rare().drawing.clone()
+            }) else {
+                continue;
+            };
+            if self.sync_canvas_natural_size(key, &drawing) {
+                self.mark(key, dirty::CANVAS);
+            }
+        }
+        pending.clear();
+        self.font_sized_pending = pending;
+    }
+
     /// The paint properties canvas `key` paints with (its own over those
     /// of the views around it, as CSS inherits them) and its text color,
     /// for `currentColor`.
@@ -630,27 +755,81 @@ impl<M: TextEngine> Core<M> {
 
     /// Re-resolves the direction of `key` (moved, or its parent's changed)
     /// and of the nodes inheriting it.
+    #[inline]
     pub(super) fn update_direction(&mut self, key: Key) {
         let rtl = self.resolved_rtl(key);
-        if self.nodes[key as usize].rtl == rtl {
-            return;
+        if self.nodes[key as usize].rtl != rtl {
+            self.turn(key, rtl);
         }
+    }
+
+    /// Few views ever turn: apart from the check each inserted one gets.
+    #[inline(never)]
+    fn turn(&mut self, key: Key, rtl: bool) {
         self.flip_direction(key, rtl);
         self.direction_changed(key);
     }
 
+    /// Has the platform hear which way `key` is laid out, or no longer hear
+    /// of it, where that may have changed ([`Node::told_direction`]).
+    pub(super) fn tell_direction(&mut self, key: Key) {
+        if TELLS_DIRECTION {
+            let node = &self.nodes[key as usize];
+            // One not made yet says so as it is ([`Self::mount_state`]).
+            if node.created
+                && (node.prop_bits & prop_bit::TOLD_DIRECTION != 0
+                    || node.told_direction(self.directed).0.is_some())
+            {
+                self.mark(key, dirty::DIRECTION);
+            }
+        }
+    }
+
+    /// `key` got a `direction`, or has none now. From the first one on, what
+    /// shows apart from the view it is in says its direction too.
+    #[inline(never)]
+    fn direction_set(&mut self, key: Key) {
+        if !std::mem::replace(&mut self.directed, true) {
+            let apart: Vec<Key> = self.overlays.iter().chain(&self.roots).copied().collect();
+            for key in apart {
+                if self.nodes.contains(key as usize) {
+                    self.tell_direction(key);
+                }
+            }
+        }
+        if self.nodes[key as usize].created {
+            self.mark(key, dirty::DIRECTION);
+        }
+    }
+
+    #[inline]
     pub(super) fn direction_changed(&mut self, key: Key) {
         self.components
             .executor
             .watches
             .borrow_mut()
             .directions_dirty = true;
-        let children = self.nodes[key as usize].children.clone();
-        for child in children {
-            // Not one released, still listed after a deferred detach.
-            if self.nodes.contains(child as usize) {
-                self.update_direction(child);
+        let children = &self.nodes[key as usize].children;
+        if children.len() > 8 {
+            for child in children.clone() {
+                self.parent_turned(child);
             }
+            return;
+        }
+        // A few are read from the list, which turning one leaves as it is:
+        // copying it for each view of a page costs more.
+        let mut at = 0;
+        while let Some(&child) = self.nodes[key as usize].children.get(at) {
+            at += 1;
+            self.parent_turned(child);
+        }
+    }
+
+    #[inline]
+    fn parent_turned(&mut self, child: Key) {
+        // Not one released, still listed after a deferred detach.
+        if self.nodes.contains(child as usize) {
+            self.update_direction(child);
         }
     }
 
@@ -667,6 +846,9 @@ impl<M: TextEngine> Core<M> {
         node.rtl = rtl;
         // A spaced child's margin is on its end side.
         let logical = node.has_logical || node.spaced();
+        let scrolls = node.scroll.is_some()
+            || node.list.is_some()
+            || node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
         let kind = node.kind;
         if let Some(base) = node
             .rare
@@ -676,9 +858,7 @@ impl<M: TextEngine> Core<M> {
             base.direction = direction;
             self.sync_layout_style(key);
         } else if let Some(l) = node.layout {
-            let mut layout = self.layout.style(l).clone();
-            layout.direction = direction;
-            self.layout.set_style(l, layout);
+            self.layout.set_direction(l, direction);
             self.needs_layout = true;
         }
         self.mark(key, dirty::VIEW);
@@ -686,7 +866,9 @@ impl<M: TextEngine> Core<M> {
             self.restyle(key);
         }
         self.parts_direction_changed(key);
-        self.scroll_direction_changed(key);
+        if scrolls {
+            self.scroll_direction_changed(key);
+        }
         match kind {
             Kind::Text => self.mark_text_block(key),
             Kind::Input => {
@@ -708,6 +890,8 @@ impl<M: TextEngine> Core<M> {
         if let Some(list) = node.list.as_mut() {
             list.set_mirrored(rtl && list.horizontal);
         }
+        let from_left = node.list.as_ref().is_some_and(|l| l.cells_from_left());
+        let told = node.prop_bits & prop_bit::TOLD_DIRECTION != 0;
         let (id, kind, layout, created) = (node.id, node.kind, node.layout, node.created);
         if let Some(scroll) = node.scroll.as_mut()
             && scroll.horizontal
@@ -737,8 +921,13 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                 }
                 self.needs_layout = true;
+                // It is read from its other end.
+                self.mark(key, dirty::VIEW_PROPS);
             }
             self.mark(key, dirty::SCROLL);
+        }
+        if TELLS_DIRECTION && (from_left || told) {
+            self.mark(key, dirty::DIRECTION);
         }
     }
 }

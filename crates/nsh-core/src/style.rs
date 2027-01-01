@@ -61,7 +61,8 @@ impl Color {
     }
 
     /// Parses a CSS color: hex, `rgb()` / `rgba()`, `hsl()` / `hsla()`,
-    /// `oklch()`, `oklab()` or a CSS named color.
+    /// `oklch()`, `oklab()`, a CSS named color or a `color-mix()` of any of
+    /// them (color functions nested at most 64 deep).
     pub fn parse(s: &str) -> Option<Color> {
         crate::css::color(s)
     }
@@ -776,22 +777,58 @@ impl TextTransform {
             TextTransform::None => s.into(),
             TextTransform::Uppercase => s.to_uppercase().into(),
             TextTransform::Lowercase => s.to_lowercase().into(),
-            TextTransform::Capitalize => {
-                let mut out = String::with_capacity(s.len());
-                let mut start = true;
-                for c in s.chars() {
-                    if start && c.is_alphanumeric() {
-                        out.extend(c.to_uppercase());
-                        start = false;
-                    } else {
-                        out.push(c);
-                        start |= c.is_whitespace();
-                    }
-                }
-                out.into()
-            }
+            TextTransform::Capitalize => capitalize(s).into(),
         }
     }
+}
+
+/// `text-transform: capitalize`: the first letter of each word in upper
+/// case. Words are the browsers': any punctuation, symbol or space ends one
+/// (`big-world`, `and/or`, `e.g.`), except an apostrophe or a middle dot
+/// right after a letter (`it's`), `_` and the characters that show nothing
+/// inside a word (a soft hyphen, a joiner). A Chinese character or kana is a word
+/// of its own.
+fn capitalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    // The last character was in a word, and was a letter or digit of it.
+    let (mut inside, mut letter) = (false, false);
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if inside {
+                out.push(c);
+            } else {
+                // `\u{DF}` is `Ss` at the start of a word, not `SS`.
+                let mut upper = c.to_uppercase();
+                out.extend(upper.next());
+                out.extend(upper.flat_map(char::to_lowercase));
+            }
+            inside = !is_cjk(c);
+            letter = inside;
+        } else {
+            out.push(c);
+            match c {
+                '\'' | '\u{2019}' | '\u{B7}' => inside = letter,
+                // Neither ends a word nor starts one: `e_f`, `_foo`.
+                '_' => {}
+                _ if is_joined(c) => continue,
+                _ => inside = false,
+            }
+            letter = false;
+        }
+    }
+    out
+}
+
+/// A character of a script written without spaces and case, a word by itself.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// A combining mark or an invisible character that does not end a word.
+fn is_joined(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{300}'..='\u{36F}' | '\u{200C}' | '\u{200D}' | '\u{2060}'
+        | '\u{FE00}'..='\u{FE0F}')
 }
 
 /// Where text that does not fit `numberOfLines` is cut (`textOverflow`).
@@ -2581,8 +2618,8 @@ style_keys! {
     AlignContent = "alignContent": Layout "Distribute",
     Width = "width": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
     Height = "height": Layout "DimensionValue | \"min-content\" | \"max-content\" | \"fit-content\"",
-    MinWidth = "minWidth": Layout "LengthValue",
-    MinHeight = "minHeight": Layout "LengthValue",
+    MinWidth = "minWidth": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
+    MinHeight = "minHeight": Layout "DimensionValue" "Default 0; `\"auto\"` is CSS's automatic minimum, which keeps a flex item from shrinking below its content's smallest size.",
     MaxWidth = "maxWidth": Layout "LengthValue",
     MaxHeight = "maxHeight": Layout "LengthValue",
     AspectRatio = "aspectRatio": Layout "number | \"auto\" | `${number}/${number}` | `${number} / ${number}`" "Width over height: a number (`1.5`) or CSS's ratio (`\"16 / 9\"`); `\"auto\"` is none.",
@@ -2616,7 +2653,7 @@ style_keys! {
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
     BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
-    Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
+    Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), Windows and Linux animate lists with the same functions in the same order, and changes to or from `none`. Other lists change at once. The web uses CSS transitions.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
     ClipPath = "clipPath": View "string" "CSS's `clip-path`: everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four values, as `margin`) and rounds the corners (`round`, one to four radii in points). `\"polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)\"` joins points, each a horizontal and a vertical value, after an optional `nonzero,` or `evenodd,` fill rule. A value is a length, a percentage of the width or height, or a `calc()` of the two. `\"none\"` clips nothing. It transitions (`transitionProperty: \"clip-path\"`, or `all`) between two `inset()`s, or between two polygons with the same fill rule and number of points; any other change applies at once, as in CSS.",
@@ -2955,6 +2992,18 @@ impl std::hash::Hash for PropertyValue {
         fn raw(length: taffy::CompactLength) -> (usize, u32) {
             (length.tag(), length.value().to_bits())
         }
+        /// A grid line or span: its kind, number and name.
+        fn placement<H: std::hash::Hasher>(p: &taffy::GridPlacement<String>, state: &mut H) {
+            use taffy::GridPlacement as P;
+            discriminant(p).hash(state);
+            match p {
+                P::Auto => {}
+                P::Line(line) => line.as_i16().hash(state),
+                P::Span(tracks) => tracks.hash(state),
+                P::NamedLine(name, n) => (name, n).hash(state),
+                P::NamedSpan(name, n) => (name, n).hash(state),
+            }
+        }
         discriminant(self).hash(state);
         match self {
             V::Default | V::CurrentColor => {}
@@ -3045,8 +3094,11 @@ impl std::hash::Hash for PropertyValue {
             V::GridTemplate(t) => t.0.0.len().hash(state),
             V::GridTracks(l) => l.len().hash(state),
             V::GridAutoFlow(f) => discriminant(f).hash(state),
-            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
-            V::GridPlacement(p) => discriminant(p).hash(state),
+            V::GridLine(l) => {
+                placement(&l.start, state);
+                placement(&l.end, state);
+            }
+            V::GridPlacement(p) => placement(p, state),
         }
     }
 }
@@ -5977,6 +6029,29 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_eq!(hash(&a), hash(&b));
+        // The lines and spans of a grid item differ in their number or name.
+        let lines = [
+            "auto",
+            "2",
+            "3",
+            "-2",
+            "span 2",
+            "span 3",
+            "2 / 4",
+            "2 / 5",
+            "2 / span 2",
+            "a",
+            "b",
+            "a 2",
+            "span a",
+            "span a 2",
+            "span b",
+        ];
+        let hashes = lines
+            .map(|v| hash(&StyleKey::GridRow.parse_value(StyleValue::Str(v)).unwrap()))
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(hashes.len(), lines.len());
     }
 
     #[test]
@@ -6002,6 +6077,24 @@ mod tests {
             StyleKey::Top.parse_value(StyleValue::Str("auto"))
         );
         assert!(StyleKey::Padding.length_value(Length::Auto).is_err());
+    }
+
+    /// A key that takes `"auto"` says so in its TypeScript type.
+    #[test]
+    fn keys_that_take_auto_are_declared_with_it() {
+        let undeclared: Vec<_> = STYLE_TYPES
+            .iter()
+            .filter(|t| {
+                let key = StyleKey::parse(t.name).unwrap();
+                key.parse_value(StyleValue::Str("auto")).is_ok()
+                    && !["\"auto\"", "DimensionValue", "string"]
+                        .iter()
+                        .any(|ty| t.ts.contains(ty))
+            })
+            .map(|t| t.name)
+            .collect();
+        // CSS has no `auto` maximum: it is read as none, but not declared.
+        assert_eq!(undeclared, ["maxWidth", "maxHeight"]);
     }
 
     #[test]
@@ -7122,12 +7215,49 @@ mod tests {
         );
         assert_eq!(
             TextTransform::Capitalize.apply("hello wörld-x  ünd"),
-            "Hello Wörld-x  Ünd"
+            "Hello Wörld-X  Ünd"
         );
         assert_eq!(
             s.set("fontStyle", StyleValue::Str("oblique")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    /// The results are Chrome's.
+    #[test]
+    fn capitalize_starts_words_where_browsers_do() {
+        for (text, shown) in [
+            ("hello big-world it's 3rd", "Hello Big-World It's 3rd"),
+            (
+                "o'neil o\u{2019}neil co-op's",
+                "O'neil O\u{2019}neil Co-Op's",
+            ),
+            ("a/b c.d e_f g:h", "A/B C.D E_f G:H"),
+            ("_foo __foo -_x 1_a", "_Foo __Foo -_X 1_a"),
+            (
+                "(paren) \"quote\" \u{2018}single\u{2019}",
+                "(Paren) \"Quote\" \u{2018}Single\u{2019}",
+            ),
+            ("1st x3y 24/7a 3d-print", "1st X3y 24/7a 3d-Print"),
+            (
+                "foo\u{2013}bar foo\u{2014}bar a\u{2026}b",
+                "Foo\u{2013}Bar Foo\u{2014}Bar A\u{2026}B",
+            ),
+            ("école ßtraße ﬁn", "École Sstraße Fin"),
+            ("e\u{301}cole cafe\u{301}s", "E\u{301}cole Cafe\u{301}s"),
+            (
+                "a\u{A0}b a\u{200B}b a\u{AD}b",
+                "A\u{A0}B A\u{200B}B A\u{AD}b",
+            ),
+            ("@name #tag $x &y +z -x --y", "@Name #Tag $X &Y +Z -X --Y"),
+            ("你好world 中a", "你好World 中A"),
+            (
+                "a🙂b x\u{B7}y x\u{2022}y ab''cd",
+                "A🙂B X\u{B7}y X\u{2022}Y Ab''Cd",
+            ),
+        ] {
+            assert_eq!(TextTransform::Capitalize.apply(text), shown);
+        }
     }
 
     #[test]

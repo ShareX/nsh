@@ -173,7 +173,7 @@ impl<M: TextEngine> Core<M> {
         let (block_start, block_end) = if parent == view {
             let v = &self.nodes[view as usize];
             let end = match (&v.list, v.scroll.as_ref().and_then(|s| s.content)) {
-                (Some(list), _) => list.content_len(),
+                (Some(list), _) => list.border_start + list.content_len(),
                 (None, Some(content)) => main(content.width.0, content.height.0),
                 (None, None) => f32::INFINITY,
             };
@@ -221,7 +221,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The scroll view around `key` (a `Scroll`, or a list of its own) and
     /// whether it scrolls sideways; `None` at a root view.
-    fn sticky_scroller(&self, key: Key) -> Option<(Key, bool)> {
+    pub(super) fn sticky_scroller(&self, key: Key) -> Option<(Key, bool)> {
         let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             let n = &self.nodes[k as usize];

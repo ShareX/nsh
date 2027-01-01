@@ -402,6 +402,7 @@ Elevation 用于解释叠放关系，而不是表达重要程度。基础表面�
 
 - 标题栏使用应用的 surface token，随应用的浅色、深色和自定义主题变化；侧边栏布局中，侧边栏和内容区各自的颜色一直延伸到窗口顶边，上方不再有整宽的横条；
 - 用 `titleBar()` / `title_bar()` 为原生窗口按钮留位（`left` 是 macOS 红绿灯，`right` 是 Windows 与 Linux 的按钮），不要写死 padding，高度也取自这个 API；
+- 盖在窗口上的面板也要避开这些按钮：侧边 sheet 在有窗口按钮的一侧从标题栏下方开始（[Sheet](../elements/sheet.md#the-window-buttons)），关闭按钮才不会被窗口按钮压住；
 - 标题栏里放真实内容：侧边栏的品牌或折叠按钮、页面标题、搜索、主要操作，而不是在标题栏下面再叠一个空 header；
 - 标题栏背景标记 `.window_drag(true)`，可交互的子元素用 `.window_drag(false)`；保留平台的双击行为。
 
@@ -1101,7 +1102,7 @@ Dense 不等于拥挤。在 table、tree、长列表与 editor 中：
 
 无障碍（A11y）名称和标签可以保持英文，无需本地化。为操作某个条目的控件命名时，保留条目自身的标签，即使该标签已经本地化。这项例外不适用于可见界面文案。
 
-文案必须承受扩展、CJK 排版、从右到左的文字和不同快捷键写法。不要按一条英文 label 固定控件宽度；不要把文字放进 raster asset；不要拼接翻译片段；只有存在 tooltip 等恢复路径时才截断 label。
+文案必须承受扩展、CJK 排版、从右到左的文字和不同快捷键写法。不要按一条英文 label 固定控件宽度；不要把文字放进 raster asset；不要拼接翻译片段；只有存在恢复路径时才截断 label：使用指针时，被截断的 `Text` 会自己显示全文；在手机上要为全文另外安排位置。
 
 尊重有意义的平台差异：Command/Control、原生窗口装饰、系统 appearance、scrollbar、menu 和 notification 能力，以及手机上的系统标题栏、返回手势和提示框。各平台的信息架构应稳定，但不能为了表面像素一致而消除用户熟悉的平台行为。
 
@@ -1111,7 +1112,7 @@ NSH 应用运行在手机、平板、桌面和 Web 上，也经常运行在宿�
 - **宿主的主题。** 嵌入的应用可以拿到宿主的主题；读取 token 的类名和 Rust 绑定会以原生方式跟随它（[主题 token](./tailwind.md#主题-token)）。
 - **安全区域与键盘。** 内容留在安全区域内（`env(safe-area-inset-*)`、`safeAreaInsets()`），输入框留在软键盘上方（`env(keyboard-inset-height)`）（[设备与环境](./device-and-environment.md)）。
 - **外观、文字大小与动效。** 每个界面都在浅色和深色（`dark:`、`colorScheme()`）、用户的文字大小和减少动态效果（`motion-reduce:`、`reduceMotion()`）下可用。
-- **从右到左。** 布局方向跟随语言区域，`direction` 样式可以为一个视图及其子树单独设置；start 与 end 属性随之镜像（[从右到左](./layout.md#从右到左)）。
+- **从右到左。** 布局方向跟随应用显示的语言，`direction` 样式可以为一个视图及其子树单独设置；start 与 end 属性随之镜像（[从右到左](./layout.md#从右到左)）。
 - **触摸与指针。** 触摸目标至少 44 × 44 点；悬停和工具提示只在有指针时出现。
 
 ```tsx tabs

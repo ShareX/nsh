@@ -107,6 +107,7 @@ struct EnvSignals {
     dark: Memo<bool>,
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
+    font_scaling: Memo<crate::platform::FontScaling>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
@@ -156,6 +157,9 @@ impl EnvSignals {
                 dark: part!(dark),
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
+                font_scaling: computed(move || {
+                    signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
+                }),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
@@ -341,10 +345,19 @@ impl super::Runtime {
         }
     }
 
-    /// `host` goes: its insets are no longer read.
-    pub(crate) fn forget_host(&self, host: NodeId) {
+    /// `host` goes: its insets are no longer read, and `heard`, the nested
+    /// hosts it listened to, have no handler any more. One entry for them
+    /// all: every component released comes here.
+    pub(crate) fn forget_host(&self, host: NodeId, heard: impl Iterator<Item = NodeId>) {
         let _entered = self.enter();
-        with_data(|d| d.ambient.insets.remove(&host));
+        with_data(|d| {
+            if !d.ambient.insets.is_empty() {
+                d.ambient.insets.remove(&host);
+            }
+            for id in heard {
+                d.listened.remove(&id);
+            }
+        });
     }
 }
 
@@ -441,6 +454,13 @@ pub fn accent_color() -> Option<AdaptiveColor> {
 /// The user's text size relative to the default (TS: `fontScale()`).
 pub fn font_scale() -> f32 {
     env(|e| e.font_scale)
+}
+
+/// How the core grows the font size of each text for [`font_scale`], for
+/// components that measure in the size drawn.
+#[doc(hidden)]
+pub fn font_scaling() -> crate::platform::FontScaling {
+    env(|e| e.font_scaling)
 }
 
 /// The user asked for less motion (TS: `reduceMotion()`).
@@ -861,7 +881,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 
 /// The file the app's log lines are written to (TS: `process.logFile`): a
 /// packaged desktop app's rolling log, `logs/app.log` in the app's data
-/// directory, for a diagnostics report or an "Open logs folder" command
+/// directory (on Linux in its state directory, `~/.local/state/<app id>`),
+/// for a diagnostics report or an "Open logs folder" command
 /// (older files beside it are `app.1.log`, `app.2.log`, ...). `None` where
 /// the lines go to the platform's log only: development hosts, embedding
 /// apps, mobile, the web.
@@ -1053,7 +1074,8 @@ pub(crate) fn save_dialog(
 /// Opens the local file or folder at `path` (absolute) in its default app
 /// (GPUI's `open_with_system`), to await in a task or drop: `Ok` once it
 /// opened, the error when it did not (no app for it, a relative path, a
-/// platform that opens no local paths). [`open_url`] opens no `file:`
+/// platform that opens no local paths). iOS shows a file in Quick Look, over
+/// the app, and answers once it is there. [`open_url`] opens no `file:`
 /// URLs; this is their way.
 pub fn open_path(path: impl Into<PathBuf>) -> Answer<Result<(), String>> {
     file_request(
@@ -1123,7 +1145,7 @@ pub fn pick_files(
 pub fn notification_permission() -> Answer<crate::notifications::NotificationPermission> {
     let (answer, slot) = Answer::new();
     act(Action::Notification(
-        super::NotificationAction::Permission {
+        super::NotificationRequest::Permission {
             ask: false,
             answer: slot,
         },
@@ -1137,7 +1159,7 @@ pub fn notification_permission() -> Answer<crate::notifications::NotificationPer
 pub fn request_notification_permission() -> Answer<crate::notifications::NotificationPermission> {
     let (answer, slot) = Answer::new();
     act(Action::Notification(
-        super::NotificationAction::Permission {
+        super::NotificationRequest::Permission {
             ask: true,
             answer: slot,
         },
@@ -1149,7 +1171,7 @@ pub fn request_notification_permission() -> Answer<crate::notifications::Notific
 /// system took it: not without the permission. To await in a task.
 pub fn show_notification(notification: crate::notifications::Notification) -> Answer<bool> {
     let (answer, slot) = Answer::new();
-    act(Action::Notification(super::NotificationAction::Show {
+    act(Action::Notification(super::NotificationRequest::Show {
         notification,
         answer: slot,
     }));
@@ -1159,7 +1181,7 @@ pub fn show_notification(notification: crate::notifications::Notification) -> An
 /// Removes the notification called `id`, shown or waiting to show (TS:
 /// `Notifications.close`).
 pub fn close_notification(id: impl Into<String>) {
-    act(Action::Notification(super::NotificationAction::Close(
+    act(Action::Notification(super::NotificationRequest::Close(
         id.into(),
     )));
 }
@@ -1168,22 +1190,22 @@ pub fn close_notification(id: impl Into<String>) {
 /// an earlier run of the app left included where the platform can reach
 /// them (TS: `Notifications.closeAll`): what signing out clears.
 pub fn close_all_notifications() {
-    act(Action::Notification(super::NotificationAction::CloseAll));
+    act(Action::Notification(super::NotificationRequest::CloseAll));
 }
 
 /// Shows `count` on the app's icon, 0 clears it (TS: `Notifications.setBadge`).
 pub fn set_badge(count: u32) {
-    act(Action::Notification(super::NotificationAction::SetBadge(
+    act(Action::Notification(super::NotificationRequest::SetBadge(
         count,
     )));
 }
 
-/// The id of the next notification the user presses (TS:
+/// The next press of a notification or of one of its buttons (TS:
 /// `Notifications.on("press", ...)`), those that started the app first. To
 /// await in a task.
-pub fn next_notification_press() -> Answer<String> {
+pub fn next_notification_press() -> Answer<crate::notifications::NotificationPress> {
     let (answer, slot) = Answer::new();
-    act(Action::Notification(super::NotificationAction::NextPress(
+    act(Action::Notification(super::NotificationRequest::NextPress(
         slot,
     )));
     answer
@@ -1944,15 +1966,32 @@ pub fn after_render(f: impl FnOnce() + 'static) {
     });
 }
 
+/// The number of the render round being made (the one in progress, else the
+/// next): the events of one turn see the same one. Tells what happened in
+/// this round from what an earlier one sent, without another round as
+/// [`after_render`] takes. A commit is one round, more when its views or JS
+/// ask for them.
+#[doc(hidden)]
+pub fn render_round() -> u64 {
+    executor().rounds.get()
+}
+
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
 /// its result; `tokio::task::spawn_blocking`), starting at once, whether
-/// called from a task, a render, an effect or a handler. Not in
-/// WebAssembly: code that should also run on the web uses the engine's
-/// services instead ([`fetch`], [`timer`]).
+/// called from a task, a render, an effect or a handler. `f` reads the
+/// host's values as its caller does (`engine_context`,
+/// [`crate::data_dir`]); they live until it returns, which can be after
+/// their engine stopped. Not in WebAssembly: code that should also run on
+/// the web uses the engine's services instead ([`fetch`], [`timer`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> tokio::task::JoinHandle<R> {
+    let context = super::engine_context::current_context();
+    let f = move || {
+        let _context = context.as_ref().map(super::EngineContext::enter);
+        f()
+    };
     // Tasks are polled in the runtime's context; outside a task the
     // surface's runtime is the one they would be.
     match tokio::runtime::Handle::try_current() {
@@ -2127,6 +2166,13 @@ impl KeyBindingHandle {
             keys.borrow_mut().set_pass_through(self.id, pass_through);
         }
     }
+
+    /// The key that fired this binding goes on to the next binding below it,
+    /// for a handler that turns out to have no use for it.
+    #[doc(hidden)]
+    pub fn pass_on(&self) {
+        act_if_running(Action::PassKey { binding: self.id });
+    }
 }
 
 /// [`on_key_with`] returning a handle that can update `pass_through` in place.
@@ -2146,9 +2192,10 @@ pub fn on_key_with_handle(
     let owner = Owner::current();
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
     // It belongs to the window whose tree binds it (`current_window`); with
-    // no window around it in Rust (a component JS placed in a `Window`),
-    // the core finds the window its owner's component shows in. An app-wide
-    // binding (`KeyScope::App`) belongs to every window.
+    // no `window()` around it in Rust (a component JS placed in a `Window`,
+    // and may move out of it), the core finds the window its owner's
+    // component shows in. An app-wide binding (`KeyScope::App`) belongs to
+    // every window.
     let (window, app) = match options.scope {
         KeyScope::App => (None, true),
         KeyScope::Window => (
@@ -2428,7 +2475,7 @@ fn add_order_watch(
     let owner = Owner::current();
     let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches
+    let (id, watch) = watches
         .borrow_mut()
         .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
@@ -2438,7 +2485,7 @@ fn add_order_watch(
             drop(removed);
         }
     });
-    super::OrderWatch::new(dirty)
+    watch
 }
 
 /// Watches where the element `target` names is while the current owner
@@ -2750,7 +2797,7 @@ mod tests {
 
     #[test]
     fn a_timer_no_instant_can_hold_stays_pending() {
-        let mut delay = Box::pin(timer(Duration::MAX));
+        let mut delay = std::pin::pin!(timer(Duration::MAX));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(delay.as_mut().poll(&mut cx).is_pending());

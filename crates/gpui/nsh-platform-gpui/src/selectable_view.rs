@@ -27,7 +27,9 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Points,
     geometry::{Point, point},
-    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
+    selection::{
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, expand_hit_frame, marker_of,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -104,6 +106,8 @@ struct AreaText {
     to_root: Mat4,
     /// Its content box in the area's coordinates.
     frame: Bounds<Points>,
+    /// Its selection hit box in the area's coordinates.
+    hit_frame: Bounds<Points>,
     /// The list marker beside it (`selection::marker_of`).
     marker: Option<String>,
 }
@@ -136,6 +140,10 @@ impl SelectionTexts for AreaTexts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.texts[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.texts[i].hit_frame
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {
@@ -225,11 +233,18 @@ fn collect(
             // A list marker, maybe: the next text's copy starts with it.
             *chrome = Some((drawn.text.text.to_string(), frame));
         } else {
+            let hit_frame = frame_in(
+                area,
+                m,
+                expand_hit_frame(drawn.content, s.props.selection_margins),
+            )
+            .unwrap_or(frame);
             out.push(AreaText {
                 view: view.clone(),
                 text: drawn.text.clone(),
                 to_root: *m,
                 frame,
+                hit_frame,
                 marker: marker_of(chrome.take().as_ref(), frame),
             });
         }
@@ -596,6 +611,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, kind: PointerKind, x: f32, y: f32) 
                 let text = (!a.model.is_empty())
                     .then(|| AreaTexts::of(&a.area).map(|texts| a.model.text(&texts)))
                     .flatten();
+                #[cfg(target_os = "linux")]
+                if text.is_some() {
+                    complete_primary(a);
+                }
                 (true, text)
             });
             if ended_drag {
@@ -622,6 +641,34 @@ fn set_primary(text: String) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = text;
+}
+
+/// Puts the texts of `a`'s selection with no view in the primary selection
+/// too, once the engine hands them over: the release does not wait for it.
+#[cfg(target_os = "linux")]
+fn complete_primary(a: &Active) {
+    let (key, area, reach) = (a.surface, a.area.id(), a.model.reach());
+    let Some(surface) = Surface::by_key(key) else {
+        return;
+    };
+    surface.control(|c| {
+        c.selection_texts(area, &a.model, move |texts| {
+            let Some(texts) = texts else { return };
+            crate::rt::invoke(move || {
+                let text = ACTIVE.with_borrow(|active| {
+                    // Nothing else was selected since.
+                    let same = |a: &&Active| {
+                        a.surface == key && a.area.id() == area && a.model.reach() == reach
+                    };
+                    let a = active.as_ref().filter(same)?;
+                    Some(a.model.copy_in(&texts)?.0)
+                });
+                if let Some(text) = text {
+                    set_primary(text);
+                }
+            });
+        });
+    });
 }
 
 /// How a drag at `(x, y)` (root coordinates) scrolls the scroll views
@@ -799,6 +846,21 @@ fn select_all(surface: u64, area: &NshView) {
     });
 }
 
+/// The selected text of `a`, as a copy gives it. The engine makes it when
+/// some of the area's texts have no view (`EngineControl::selection_copy`).
+fn copied(a: &Active) -> String {
+    let mounted = || {
+        let texts = AreaTexts::of(&a.area);
+        let text = texts.map_or_else(String::new, |texts| a.model.text(&texts));
+        (text, None)
+    };
+    let mut copy = None;
+    if let Some(surface) = Surface::by_key(a.surface) {
+        surface.control(|c| copy = Some(c.selection_copy(a.area.id(), &a.model, mounted)));
+    }
+    copy.unwrap_or_else(mounted).0
+}
+
 /// The selected text of the active area of `surface`, if any is selected.
 fn selected_text(surface: u64) -> Option<String> {
     ACTIVE.with_borrow(|active| {
@@ -806,31 +868,42 @@ fn selected_text(surface: u64) -> Option<String> {
         if a.model.is_empty() {
             return None;
         }
-        let texts = AreaTexts::of(&a.area)?;
-        Some(a.model.text(&texts)).filter(|t| !t.is_empty())
+        Some(copied(a)).filter(|t| !t.is_empty())
     })
 }
 
-/// The app's items of `area`'s selection menu (`selectionMenu`), after a
-/// separator: each reports its id as the root's `Menu` event.
-fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
-    use nsh_core::desktop::MenuItem;
+/// The app's items of `area`'s context menu (`contextMenu`): Copy and Select
+/// All act on that area; an app's action reports its id as the root's `Menu`.
+fn context_items(area: &NshView, selected: bool, out: &mut Vec<crate::chrome::LocalItem>) {
+    use nsh_core::desktop::{MenuItem, MenuRole};
 
     use crate::chrome::LocalItem;
-    let menu = area.state().props.selection_menu.clone();
-    if menu.is_empty() {
+    let Some(menu) = area.state().props.context_menu.clone() else {
         return;
-    }
-    out.push(LocalItem::Separator);
+    };
     for item in menu.iter() {
         match item {
             MenuItem::Action(action) => {
                 let id = action.id;
+                let role = action.role;
+                let target = area.clone();
                 out.push(LocalItem::Item {
-                    role: None,
+                    role,
                     label: action.label.clone().into(),
-                    enabled: action.enabled,
+                    enabled: action.enabled && (role != Some(MenuRole::Copy) || selected),
                     action: Rc::new(move |s| {
+                        if let Some(role) = role {
+                            match role {
+                                MenuRole::Copy => {
+                                    if let Some(text) = selected_text(s.key()) {
+                                        crate::system::set_clipboard_text(&text);
+                                    }
+                                }
+                                MenuRole::SelectAll => select_all(s.key(), &target),
+                                _ => {}
+                            }
+                            return;
+                        }
                         if id != 0 {
                             s.event(
                                 nsh_core::ROOT_ID,
@@ -847,7 +920,9 @@ fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
     }
 }
 
-/// A right click in `area`: Copy (its selection), Select All and the app's items.
+/// A right click in `area`: the app's `contextMenu` when set (no system
+/// items merged; an empty menu opens nothing), else Copy (its selection)
+/// and Select All.
 pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use nsh_core::desktop::MenuRole;
 
@@ -855,8 +930,17 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     // The area becomes the active one, for Select All and the keys.
     let key = surface.key();
     let selected = with_area(key, area, |a| !a.model.is_empty());
+    if let Some(menu) = area.state().props.context_menu.clone() {
+        if menu.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        context_items(area, selected, &mut items);
+        crate::chrome::popup_actions(surface, items);
+        return;
+    }
     let all = area.clone();
-    let mut items = vec![
+    let items = vec![
         LocalItem::Item {
             role: Some(MenuRole::Copy),
             label: "".into(),
@@ -874,7 +958,6 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
             action: Rc::new(move |s| select_all(s.key(), &all)),
         },
     ];
-    app_items(area, &mut items);
     crate::chrome::popup_actions(surface, items);
 }
 

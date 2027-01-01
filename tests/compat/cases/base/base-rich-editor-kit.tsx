@@ -67,6 +67,10 @@ function App() {
       const bold = editor.run(command("toggleBold"));
       return `${selected} ${bold} ${editor.isActive("bold")}`;
     });
+    step("Past the end", () => {
+      const editor = createRichEditor({ extensions: [StarterKit], content: "Hello" });
+      return `${editor.run(setTextSelection(99))} ${editor.run(insertText("!"))} ${editor.getText()}`;
+    });
     step("Configure", () => {
       const editor = createRichEditor({
         extensions: [StarterKit.configure({ bold: false, heading: { levels: [1, 2] } })],
@@ -79,6 +83,29 @@ function App() {
         bold = e instanceof TypeError ? "unknown" : "other";
       }
       return `${editor.can(command("toggleHeading", { level: 3 }))} ${editor.can(command("toggleHeading", { level: 2 }))} ${bold}`;
+    });
+    step("Block image", () => {
+      const html = '<p>a</p><img src="a.png"><p>b</p>';
+      const read = (extensions: RichExtension[]) => {
+        const editor = createRichEditor({ extensions });
+        editor.setContent(html, "html");
+        return editor.getHTML() === html;
+      };
+      return `${read([StarterKit.configure()])} ${read([StarterKit.configure({ image: { inline: true } })])}`;
+    });
+    step("Inline image saved", () => {
+      const html = '<p>a <img src="a.png"> b</p>';
+      const inline = createRichEditor({ extensions: [StarterKit.configure({ image: { inline: true } })] });
+      inline.setContent(html, "html");
+      const json = inline.getJSON();
+      const block = createRichEditor({ extensions: [StarterKit.configure()], content: json });
+      const created = block.getHTML();
+      block.setContent(json);
+      const object = block.getHTML();
+      block.setContent(JSON.stringify(json), "json");
+      const text = block.getHTML();
+      block.setContent(inline.getHTML(), "html");
+      return `${created === object && object === text && text === block.getHTML()} ${created}`;
     });
     step("Extension", () => {
       const bold: RichExtension = Bold.configure({});
@@ -192,6 +219,25 @@ function App() {
         content: "x",
       });
       return `${plain.defaultLanguage} ${rust.defaultLanguage} ${editor.isEditable}`;
+    });
+    step("Pre-wrap HTML", () => {
+      const editor = createRichEditor({ extensions: [StarterKit.configure({ trailingNode: false })] });
+      editor.setContent('<p style="white-space: pre-wrap">  a   b  </p>', "html");
+      const kept = editor.getText();
+      editor.setContent(
+        '<ul><li><span style="white-space: pre-wrap">Hello</span>\n      world</li></ul>',
+        "html",
+      );
+      const list = editor.getJSON() as {
+        content?: Array<{
+          content?: Array<{
+            content?: Array<{ content?: Array<{ type: string; text?: string }> }>;
+          }>;
+        }>;
+      };
+      const inline = list.content?.[0]?.content?.[0]?.content?.[0]?.content ?? [];
+      const hasBreak = inline.some((node) => node.type === "hardBreak");
+      return `${JSON.stringify(kept)} ${JSON.stringify(editor.getText())} ${hasBreak}`;
     });
     lines.set(out);
   };

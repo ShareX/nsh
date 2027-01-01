@@ -133,8 +133,9 @@ pub(crate) fn cover(window: &gtk4::Window, monitor: Option<&gtk4::gdk::Monitor>,
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use nsh_core::desktop::WindowKind;
+
+    use super::*;
 
     #[test]
     fn full_screen_above_the_dock_is_a_cover() {

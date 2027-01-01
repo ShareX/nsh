@@ -236,6 +236,8 @@ text("Today")
 
 文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。要放大整个界面，嵌入它的应用可以设置[界面缩放](#界面缩放)。
 
+在 Android 14 及以上，大字比小字放大得少，和系统自带的应用一致：设置为 2 时，14 点的文字按 26 点绘制，24 点的标题按 36 点而不是 48 点绘制。`font_scale()` 读到的仍是 2，所以让容器由文字撑开，不要用某个长度乘以 `font_scale()` 来算尺寸。应用或宿主应用自己设置的文字大小，会把所有文字放大同样的倍数。
+
 `set_font_scale(Some(1.3))`（TSX：`nsh` 中的 `setFontScale(1.3)`）让应用的文字使用自己的大小，用于应用内的文字大小设置。桌面应用就靠它提供这项设置：在 macOS 上，不设置它时 `fontScale()` 始终为 1。设置后 `font_scale()` 立即读到新值，所有允许字体缩放的文字重新排版，和用户修改系统设置时一样。系统设置变化时它保持不变，也优先于[宿主应用](#在嵌入它的应用中)设置的文字大小；`None`（`"system"`）恢复跟随它们。在 TSX 中，传入的值不是大于 0 的有限数时会抛出 `TypeError`。这个设置只在应用运行期间有效：要记住用户的选择，就把它存起来，启动时再设置一次。
 
 ```tsx tabs
@@ -389,6 +391,12 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 ```
 
 `Date` 的本地时间一如既往地跟随系统时区：`time_zone` 给出它的名称。`Intl` 也按这个时区格式化本地时间，给出的名称与它相同：`Intl.DateTimeFormat().resolvedOptions().timeZone` 就是 `localeSettings().timeZone`，`{ timeZone: localeSettings().timeZone }` 按本地时间格式化。测试中，`localeSettings()` 给出的是 `open` 或 `app.setLocaleSettings` 设置的时区（否则是 `UTC`）；`Date` 和 `Intl` 的本地时间仍是这台机器的，`Intl` 给出的也是这台机器的时区。
+
+在 Windows 上，即使进程设置了环境变量 `TZ`，`Date` 和 `Intl` 仍使用 Windows 的系统时区。若 Windows 能将该设置映射到
+IANA 时区名称，把这个名称传回 `Intl.DateTimeFormat`，就能按夏令时切换前后各自的时差格式化日期。
+
+在所有平台上，显式指定应用通过 `timeZones` 打包的时区时，都会使用包内的规则和显示名称，即使它恰好是本机时区。
+省略 `timeZone` 时仍使用系统本地时间。
 
 ## 在嵌入它的应用中
 
@@ -630,7 +638,7 @@ Android 上默认使用 `filesDir/nsh/<app id>`。
 
 没有可用路径时（例如在 Web 上），两个 Rust 函数均返回 `None`，`process.dataDir` 为 `null`。写入前请先创建目录。
 
-打包的桌面应用把日志写到其中的 `logs/app.log`：Rust 中是 `log_file()`，TSX 中是 `process.logFile`
+打包的桌面应用把日志写到其中的 `logs/app.log`，Linux 上默认改为写到 `~/.local/state/<id>` 下：Rust 中是 `log_file()`，TSX 中是 `process.logFile`
 （[桌面上的日志文件和级别](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)）。
 
 ```rust
@@ -685,7 +693,7 @@ view()
 
 ## 从右到左
 
-当设备语言是从右到左书写的（阿拉伯语、希伯来语、波斯语等），NSH 会从右到左布局应用：横排从右侧开始，逻辑样式属性取从右到左时的那一侧，文字右对齐，原生控件镜像显示。布局方向自动跟随用户的语言。视图的 `direction` 样式（`"ltr"`、`"rtl"` 或 `"inherit"`；Rust 中为 `.direction(LayoutDirection::..)`）设置其子树的方向；设在根视图上即设置整个应用的方向。
+当应用显示的语言是从右到左书写的（阿拉伯语、希伯来语、波斯语等），NSH 会从右到左布局应用：横排从右侧开始，逻辑样式属性取从右到左时的那一侧，文字右对齐，原生控件镜像显示。布局方向自动跟随[应用显示的语言](./i18n.md#应用显示的语言)：应用用 `setLocale` 选定的语言，没有选定时是用户的语言中第一个有译文的。在阿拉伯语的设备上，只有中英文的应用显示英文，仍然从左到右布局。没有译文的应用跟随设备的语言。视图的 `direction` 样式（`"ltr"`、`"rtl"` 或 `"inherit"`；Rust 中为 `.direction(LayoutDirection::..)`）设置其子树的方向；设在根视图上即设置整个应用的方向。
 
 修改会立即生效，无需重启应用；本页的演示就在切换 `direction` 样式。
 

@@ -146,6 +146,12 @@ When the editor's box gets shorter — the software keyboard lifted over the pag
 in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
 scrolled elsewhere) is not brought back by a resize.
 
+### Mouse selection
+
+On desktop, double-click a word and drag without releasing the second click to select whole words.
+Triple-click and drag to select whole paragraphs. If you drag back past the starting word or paragraph,
+it stays selected.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
@@ -310,8 +316,27 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Markdown beside Chinese, Japanese and Korean characters reads as in [`TextView`](./text-view.md#the-document):
+`**注意：**请看` is bold up to the colon and stays bold when you export and reimport it, and
+`https://example.com。下一句` links `https://example.com`. Strikethrough takes two tildes (`~~gone~~`). A single one is
+text, as in `1~3天`.
+
 Bold and italic can start together and end at different points. After you export and reimport
 `**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
+
+When you export Markdown, leading and trailing Unicode spaces move outside bold, italic and strikethrough marks.
+For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`.
+
+Bold, italic and strikethrough can start or end at a soft break.
+If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
+The first line stays bold when you import the Markdown again.
+
+RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
+For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
+
+Bold, italic and strikethrough keep the punctuation you select. For example, if you make
+`(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
+`open` and `now` stay plain.
 
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
@@ -355,7 +380,9 @@ When you import the Markdown again, the block keeps its full language and the co
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.
 `editor.run(command)` runs it and returns whether it applied; `editor.can(command)` asks without changing anything,
-which is how a toolbar enables its buttons. `editor.isActive(name, attrs?)` tells whether a mark or a node is active
+which is how a toolbar enables its buttons. `run` and `insertContent` also return `false` when the change is refused, as
+at a [character limit](#links-character-counts-and-suggestions). With a `dispatchTransaction` handler, they return `true` even if the handler drops
+the change. `editor.isActive(name, attrs?)` tells whether a mark or a node is active
 at the selection (`isActive("heading", { level: 2 })`).
 
 | Command | What it does |
@@ -367,7 +394,7 @@ at the selection (`isActive("heading", { level: 2 })`).
 | `wrapInList(name, attrs?)` | Wraps the selected blocks in a list |
 | `splitListItem(name)` / `sinkListItem(name)` / `liftListItem(name)` | Splits, indents or outdents list items |
 | `undo()` / `redo()` | Undoes or redoes a change (with `history()`) |
-| `selectAll()`, `setTextSelection(anchor, head?)`, `setNodeSelection(pos)` | Selects |
+| `selectAll()`, `setTextSelection(anchor, head?)`, `setNodeSelection(pos)` | Selects. `setTextSelection` keeps both ends inside the document's text |
 | `insertText(text)`, `insertContent(content, format?)` | Inserts text or content over the selection |
 | `setNodeAttribute(pos, attr, value)` | Sets an attribute of the node at a position, as one undoable change |
 | `command(name)` | A command without parameters by name: `"splitBlock"`, `"joinBackward"`, `"exitCode"`, `"newlineInCode"`, `"selectParentNode"`, … |
@@ -389,7 +416,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `revision` | How many transactions the state has applied |
 | `isEmpty`, `undoDepth`, `redoDepth`, `composing` | What a UI shows about the editor |
 | `setContent(content, format?)` | Replaces the document, as one undoable change |
-| `insertContent(content, format?)` | Inserts content over the selection |
+| `insertContent(content, format?)` | Inserts content over the selection; whether it was inserted |
 | `pasteHTML(html)`, `pasteText(text)` | Pastes HTML or plain text over the selection as a paste of it would go in; whether it pasted |
 | `getJSON()`, `getHTML()`, `getMarkdown()`, `getText()`, `textBetween(from?, to?, separator?)` | The document in a format |
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
@@ -441,9 +468,15 @@ editor.run(command("toggleBold"));
 `Bold`, `Italic`, `Strike`, `Code`, `Underline`, `RichLink` (Tiptap's `Link`), `Highlight`, `Subscript`, `Superscript`, `RichTextStyle` (Tiptap's `TextStyle`),
 `TextAlign`, `History`, `TrailingNode`, `Typography` and `ListKeymap`. An option named as one set to `false` leaves
 it out, an object configures it (`heading: { levels }`, `history: { depth }`, `textAlign: { types }`,
-`codeBlock: { enableTabIndentation }`). Each class's `configure(options)` and `extend({...})` make a
+`codeBlock: { enableTabIndentation }`, `image: { inline }`). Each class's `configure(options)` and `extend({...})` make a
 `RichExtension`, which has `name`, `type`, `priority` and `options`. Every editor also gets the core keymap (Enter,
 Backspace, Delete, select all).
+
+Images are blocks, as in Tiptap: `<p>a</p><img src="a.png"><p>b</p>` keeps its image between the paragraphs. JSON, HTML
+and Markdown that have an image inside a paragraph read as the text before it, the image, and the text after it; a
+linked image loses its link. An image's `width` and `height` are read from HTML and written back by `getHTML()`. `RichImage.configure({ inline: true })`, or
+`StarterKit.configure({ image: { inline: true } })`, makes images part of the text around them. In Rust it is
+`kit::image().configure(json!({ "inline": true }))`.
 
 Code blocks that name a language (` ```rust `, `toggleCodeBlock({ language: "rust" })`) are colored as `TextView`
 colors fenced code, with the same syntaxes and palette: that is `CodeBlockHighlight`, which plays the part of Tiptap's
@@ -482,7 +515,8 @@ Each extension adds Tiptap's commands, which `command(name, args)` runs: `toggle
 `setImage({ src })`, `toggleHighlight({ color })`, `setTextAlign("center")`, `unsetTextAlign`, and the link,
 character count and suggestion commands below. An image's `src` is what `Image` takes (a URL, a file path or
 `file:` URL, a `data:` URI); without `width` and `height` it shows at its natural size, and with one of them at that
-side and its aspect ratio.
+side and its aspect ratio. Where `classes.nodes.image` caps its box (`"max-h-24"`, `"max-w-40"`), the image shrinks to fit,
+keeping its aspect ratio.
 
 The list toggles work on whole lists, as a word processor's list buttons do: `toggleOrderedList` in a bulleted list
 numbers it at every level, nested lists included, and a list's own toggle takes the selected blocks out of every
@@ -614,11 +648,102 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   (ProseMirror's `handleKeyDown` returning `false`): the editor then moves the caret or deletes as if the key had not
   been captured. The answer comes a JS turn later, so a hand-back is dropped when the document or selection changed
   meanwhile (another key typed first).
-- `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
-  document without changing it. They follow every change until set again.
+- `editor.setDecorations(key, decorations)`: style inline text or nodes, hide text or draw [components in the
+  text](#components-in-the-text) without changing the document. Decorations follow edits until you set them again.
+  The attributes are `class` and, as in ProseMirror, `style`: CSS declarations (`"color: #f00; font-size: 20px"`) of the
+  properties an element's `style` has, applied over the classes.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
   `dispatch`, `setContent`, …) in that call: `filterTransaction` may drop one, `appendTransaction` may return one
-  more to apply with it. `on("revision", …)` hears every change, typing included.
+  more to apply with it. Both may read the editor (`editor.selection`, `editor.getJSON()`, …), which holds the state from
+  before the transaction until they answered. To change it, return a transaction from `appendTransaction`: a call that
+  changes the editor from inside either hook is refused (`run`, `insertContent`, `pasteText` and `pasteHTML` return
+  `false`; `dispatch`, `setContent` and `setDecorations` throw). `on("revision", …)` hears every change, typing included.
+
+#### Hide text without deleting it
+
+Use an inline decoration to hide Markdown delimiters in plain text. The editor shows `Plan` without leaving
+gaps for the asterisks. `editor.getText()` still returns `**Plan**`.
+
+```tsx
+import { RichEditorPlugin, createRichEditor, starterKit } from "nsh/base";
+
+const editor = createRichEditor({
+  content: "**Plan**",
+  plugins: [starterKit(), new RichEditorPlugin("syntax")],
+});
+editor.setDecorations("syntax", [
+  { kind: "inline", from: 1, to: 3, attrs: { style: "display: none" } },
+  { kind: "inline", from: 7, to: 9, attrs: { style: "display: none" } },
+]);
+```
+
+Set `display: none` in `attrs.style`. `attrs.class` alone can't hide text. Inline leaf nodes such as
+images and mentions stay visible.
+
+The first paragraph's text starts at position 1. Each range starts at `from` and stops just before `to`.
+Count UTF-16 code units and keep both ends on character boundaries.
+Call `editor.setDecorations("syntax", [])` to show the delimiters again.
+
+Left and Right skip the hidden characters. In this example, pressing Right at the start moves past `P`.
+By default, text you type at either edge stays visible. With no selection, Backspace and Delete
+skip the delimiters and remove the visible character in that direction. At the start, Delete removes `P`,
+leaving `**lan**` in the document. Backspace just before `P` leaves both asterisks in place.
+
+Hidden delimiters at a paragraph boundary do not prevent Backspace or Delete from joining the paragraphs.
+Deleting by word with Ctrl+Backspace or Ctrl+Delete (Option instead of Ctrl on macOS) removes any hidden
+delimiters within the deleted range.
+
+#### Components in the text
+
+A decoration of `kind: "view"` draws a component in the line at `from`: a reference count after a heading, a run button
+at the end of a line, a preview of a linked image. It is not part of the document, so it is not copied, saved or
+undone. For content that is, use a [node view](#node-views).
+
+```tsx
+import { Text } from "nsh";
+import { Button, RichEditorPlugin, StarterKit, createRichEditor, type RichDecorationViewProps } from "nsh/base";
+
+function ReferenceCount(props: RichDecorationViewProps) {
+  return (
+    <Button class="rounded bg-accent px-2" onPress={() => showReferences(props.getPos())}>
+      <Text class="text-xs">3 references</Text>
+    </Button>
+  );
+}
+
+const editor = createRichEditor({ extensions: [StarterKit], plugins: [new RichEditorPlugin("references")] });
+
+editor.setDecorations("references", [
+  { from: 13, kind: "view", side: 1, view: ReferenceCount, spec: { key: "references-plan", class: "pl-2" } },
+]);
+```
+
+- The component gets `editor` and `getPos()`, where it is now (`null` once it is gone).
+- `side` says where content inserted at the same position goes: after the component when it is negative, before it
+  otherwise.
+- `from` is inside a block of text: between two blocks nothing is drawn.
+- Deleting the character on the component's side removes the component, and undo does not bring it back: set the
+  decorations again when it should.
+- `spec.key` (a string or a number) names the component across calls. Set again with the same key in the same block of
+  text, the one shown stays as it is, with its state and `spec.class`; without a key it is made anew. When it should show
+  something else, read a signal in it or change the key. Keys are shared by all plugins of an editor: start them with
+  the plugin's own, as in `references-plan`.
+- `spec.class` styles the box around it.
+
+A screen reader reads the document's text, not a component drawn in it: offer what its buttons do elsewhere too, such
+as in a menu.
+
+In Rust, a plugin's `decorations` returns `Decoration::view(pos, side, render)`:
+
+```rust
+Decoration::view(pos, 1, |cx| {
+    let get_pos = cx.get_pos();
+    button()
+        .on_press(move || show_references(get_pos()))
+        .child(text("3 references"))
+})
+.with_spec([("key".to_owned(), json!("references-plan"))].into())
+```
 
 #### Paste
 
@@ -641,6 +766,8 @@ const paste = new RichEditorPlugin("paste")
 - `handlePaste(slice, clipboard)` returning `true` means the app handled the paste and the editor inserts nothing.
   `clipboard` is `{ text, html }`, what the clipboard held: an app that reads Word or Google Docs HTML, Markdown or a
   link in its own way inserts the result itself (`editor.run(insertContent(...))`) and returns `true`.
+  It is also asked about a paste with nothing to insert: `slice` then has no `content`, and `transformPasted` does not
+  run. Some terminals send such a paste, with `text` and `html` empty, when the clipboard has only an image.
 
 An app that cleans up the clipboard's HTML itself (Word's lists, Google Docs' wrapper, Markdown turned into HTML)
 hands the result on with `editor.pasteHTML(html)` and returns `true`; plain text goes on with `editor.pasteText(text)`.
@@ -842,6 +969,13 @@ A fold that holds nothing — an empty summary line and an empty body — is del
 anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
 content, so the whole block goes. A paragraph takes its place, joined into the textblock before
 when there is one, which takes the caret.
+
+With `Details` enabled, Markdown import and export preserve collapsible blocks as `<details>` or
+`<details open>` with a single-line `<summary>` HTML element and a Markdown body, which `TextView`
+also renders. Toggling a fold in the view leaves the document's `open` attribute unchanged, so
+`getMarkdown()` exports its initial open state. Inline formatting and escaped characters in the
+summary are kept, and raw line endings are written as `&#13;` and `&#10;`. Unclosed `<details>`
+tags, stray `</details>` tags, and documents in schemas without `Details` remain literal text.
 
 ## Tables
 

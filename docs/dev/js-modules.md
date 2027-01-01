@@ -213,7 +213,7 @@ at most one message of 8 MiB past the threshold. A clean close (the peer's close
 `close(code, reason)` and the peer's reply) makes `read()` resolve `null` after the messages before it, with
 `closeCode` / `closeReason` the frame's (1005 without a code, 1006 for a connection that ended without one); only a
 failure rejects, with a `code`. Native TLS uses the host's installed crypto provider, or a connection-local ring provider, and
-verifies certificates against the system trust store (`rustls-platform-verifier`, which Android's host initializes over JNI), as `fetch` does, in the module's `connect` and in the global `WebSocket` alike; opening a connection leaves the process-wide provider unchanged. Connections count under the VM's `Quotas` kind `runtime::WEBSOCKETS`, which the global `WebSocket`
+verifies certificates against the system trust store (`rustls-platform-verifier`, which Android's host initializes over JNI; there the app's network security config decides which roots it trusts), as `fetch` does, in the module's `connect` and in the global `WebSocket` alike; opening a connection leaves the process-wide provider unchanged. Connections count under the VM's `Quotas` kind `runtime::WEBSOCKETS`, which the global `WebSocket`
 (`nsh-js` `standard/websocket.rs`, made on first use) shares. `os.homedir()` and `process.dataDir` are metadata
 and grant no file access. On WebAssembly, `os.homedir()` throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and `process.env` is an empty object;
 both avoid `std::env`, whose accessors panic on `wasm32-unknown-unknown`.
@@ -223,8 +223,11 @@ app code runs on the browser's JavaScript engine, and the browser host supplies 
 "Standard modules in the browser"): `buffer` and `path` in JS, synchronous hashing and compression in Rust in the
 module, entropy from the browser's `crypto.getRandomValues`. All eleven catalog modules load on both, with `Buffer`
 and `crypto` globals. On the web, `path` uses POSIX separators and a virtual `/` working directory. The crates are
-published together at one version and pinned exactly (`=0.14.2`), with no git dependency or patch. `standard/declarations.rs` projects their actual exports from checksummed upstream assets in
-`crates/nsh-js/third_party/llrt-types`. `zlib` bounds each decompression (64 MiB, or the heap limit when smaller). NSH's WHATWG constructors (URL, Blob, streams, events)
+published together at one version and pinned exactly (`=0.15.3`), with no git dependency or patch. `standard/declarations.rs` projects their actual exports from checksummed upstream assets in
+`crates/nsh-js/third_party/llrt-types`. `zlib` bounds each decompression (64 MiB, or the heap limit when smaller).
+A module NSH wraps so (`crypto`'s sizes and the browser's `path` too) is evaluated as `nsh:wrapped/<name>`
+(`standard::wrapped`), which stays in the context's module list without the wrapper's limits, so the resolver refuses
+that prefix. NSH's WHATWG constructors (URL, Blob, streams, events)
 keep their identity. `console` declares the global `console`'s type next to its implementation. The
 declared interfaces define the API: basic capabilities for the TSX layer, compatible with gpui-shell's, whose
 names follow Node.js where that is familiar, not a Node.js compatibility layer (`CONTRIBUTING.md`, "NSH and the

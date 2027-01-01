@@ -182,6 +182,8 @@ fn reply(markdown: SharedString, quote: Signal<String>) -> impl IntoElement {
 
 在 macOS、Windows 和 Linux 上，可选择视图的文字被右键单击时，如果该视图（或其中包住这段文字的视图）监听了 `onContextMenu`，就由它收到事件，选区保持不变，即使文字本身可选择：应用用 `Menu.popup` 显示自己的菜单。在 Windows 上，该菜单的 `copy` 和 `selectAll` 角色作用于选区，旁边是应用针对选中内容的菜单项。没有监听时，平台会打开编辑菜单（“复制”和“全选”）。
 
+`contextMenu` 在手机和桌面上把选区菜单替换为应用的 `MenuItem`：设置后不再合并系统菜单项，空列表表示不显示菜单，应用可以据此在 `onSelectionChange` 给出的 `pageBounds` 上绘制自己的操作栏，高亮、选择手柄、复制、`clearSelection()`、`selectAll()` 和 `onSelectionChange` 都保留。未设置时沿用平台自己的菜单。`copy` 和 `selectAll` 角色会保留，使用平台的标签并作用于当前选区；其他角色、子菜单、快捷键和勾选标记会被省略。与 `TextView` 的 `contextMenu={[]}` 把右键交给平台不同，这里的空列表不会打开菜单。Rust 中为 `.context_menu(vec![..])`（空列表：`.context_menu(Vec::new())`；取消设置：`.context_menu(None)` 或不设置）。在 web 上浏览器仍显示自己的菜单。
+
 [`Input`](./input.md) 的 `onSelectionChange` 是它自己的：输入框文字中的光标和选区（`{ start, end }`）。
 
 ## 如何选择
@@ -203,7 +205,7 @@ Web 之外，一个词是一串字母、数字和 `_`，双击只选择这个词
 - **单独的文字**：不在任何可选择视图中、设置了 `userSelect: "text"` 的文字单独选择，见 [Text](./text.md#属性)。
 - **外观**是平台的高亮，颜色为每段文字的 `selectionColor`（`selection:bg-*`）：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮。没有设置颜色的文字取外层最近的视图上设置的颜色：视图的 `selection:bg-*` 类，或 Rust 中的 `.selection_color(..)`（优先于类）。在可选择视图上设置一次就能给整个选区着色；手机上的选择柄用起点文字的颜色去掉透明度后的不透明色，和系统的一样醒目。
 - **分成多段文字的一行**：把一行排成多段文字的 Rust 组件（软换行的代码行）给后面的各段设置 `.continues_text(true)`；复制时这一行完整给出，断开处没有换行，三击会选中它的所有部分。[`DiffView`](./diff-view.md) 的换行就是这样处理的。
-- **列表**：在虚拟化的 [List](./list.md) 中，选区覆盖已挂载的行；回收到视野之外的行会离开选区。
+- **列表**：在虚拟化的 [List](./list.md) 中，选区覆盖已挂载的行；回收到视野之外的行会离开选区。全选之后，滚动进入视野的行也会被选中。其他可滚动的页面（包括 `<Each>` 的行）会整页选中并复制，远在视野之外的部分也包括在内。
 
 ## 相关内容
 

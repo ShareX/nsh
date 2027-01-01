@@ -34,7 +34,8 @@ nsh run                        # --target windows is the default on Windows
 `nsh` builds a debug runner with your crate and opens the app, with its logs (`log::info!` and the rest) in the
 terminal; a change to the crate's Rust code builds the runner again and restarts the app. `cargo run` starts the same
 root from the crate's `src/main.rs`, which `nsh init --template rust` writes: [`run_app`](#embedding-in-a-win32-app)
-with `AppSource::Rust`.
+with `AppSource::Rust`. When you build and ship that executable yourself instead of using `nsh package`, see
+[Using your own Rust executable](#using-your-own-rust-executable).
 
 A TSX app names its entry, and opens in a 1200×800 window by default, with hot reload, logs in the terminal and the
 error overlay as on the other targets:
@@ -53,6 +54,14 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 ```
 
 `--window-size` is the window's size in points (`<width>x<height>`; TSX apps).
+
+`nsh test --target windows` runs a TSX app's tests in Win32 windows, on a secondary display when there is one (the main
+screen stays yours; `--display <n>` picks another, where `1` is the primary display): each app a test opens gets a window
+of its own, at the size the test asks for even on a display smaller than it, and the steps click, type and scroll with
+the system's input at the views their selectors name ([Testing](./testing-and-trace.md#on-a-real-platform)). The apps run
+in the background: their windows show while the keyboard stays with the app you type in (`--foreground` lets them become
+the active app). When starting `nsh-windows-host` directly, `--display <n|secondary>` and `--keep-window-size` apply the
+same display placement and size preservation.
 
 ### Performance monitor
 
@@ -84,6 +93,7 @@ and spaces dropped, a device name such as `NUL` prefixed with `_`; display metad
   nsh\bundle.nshc         a TSX app, compiled
   nsh\assets\…           the assets it imports (a Rust crate's `assets!()` too)
   nsh\app.json           the window title, the app id, the version, the appearance and nsh.json's window options
+  WebView2Loader.dll     starts WebView2, when nsh's x86_64 release runner may show a web view; its licence is next to it
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        the Inno Setup script for the installer
 .nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
@@ -94,15 +104,20 @@ live, or ship the installer. `nsh package` also writes `.nsh\out\<Name>.iss`, an
 script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup 6 is installed (`winget install
 JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs for the current user in
 `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar and notifications use)
-and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
+and an entry in Installed apps that uninstalls it and shows the installed version, also after an
+[app update](./app-updates.md). Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is kept, by upgrades and by the
 uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
 or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or caches there
 (`"windows": { "removeOnUninstall": ["engine"] }`). The uninstaller removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
-it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
+it uninstalls, and takes the folders of that copy off the user's `PATH`. The uninstaller also removes the app's notification registration (its AppUserModelID and the
 class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
-does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
-`--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
+does not start the removed executable, and the [links](../modules/nsh.md#urlscheme) and file types of `nsh.json`
+(`schemes`, `fileTypes`) that open with the copy it uninstalls. If the app is running, the uninstaller closes it first,
+as an upgrade does: the app cannot hold or refuse it, so it has to save its work when it goes to the background
+(`lifecycle()`) or quits (`Application.on("quit")`). With another installer (Velopack, MSIX tooling, your own), close the
+app and run it with `--nsh-unregister` from the uninstall step: the app removes its notification registration, links and
+file types and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
 without any extra tools; packaging on another system keeps the default icon. The app id groups the app's windows in
 the taskbar. `--run` launches the app after packaging it. The executable is not signed: sign it with your own
 certificate (`signtool`) to distribute it.
@@ -111,6 +126,59 @@ A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_
 runner again from its prebuilt objects (`runtime\windows\nsh-windows-app.link\`) and leaves out the other parts. This
 needs neither Rust nor Visual Studio: the linker is the `windows-linker` [component](./installation.md#components),
 which the first package downloads. If the link fails, the app gets the prebuilt runner, with every part.
+
+## Using your own Rust executable
+
+A Rust app that needs custom command-line handling, pre-window setup, or its own installer can build and ship its own
+Windows binary. That binary starts from `src/main.rs` and calls `nsh_platform_windows::run_app`, instead of using
+`nsh package`. The template from `nsh init --template rust` already adds
+`#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` so Windows opens no console window.
+
+Because `nsh-platform-windows` is a library, it does not embed Windows resources into your binary. When you ship your
+own binary, handle three Windows details:
+
+- **Application manifest and resources.** On Windows, `nsh package` embeds a version resource (`RT_VERSION`, id `1`),
+  an icon group (`RT_GROUP_ICON`, id `1`), and an application manifest (`RT_MANIFEST`, id `1`). `nsh-platform-windows`
+  loads resource id `1` as the window class icon. Without that icon resource, pass an `.ico` path in `AppOptions::icon`
+  for window and notification icons. File Explorer still shows the default executable icon unless `RT_GROUP_ICON` id `1`
+  is embedded. The manifest enables Common Controls 6.0 for themed system dialogs and declares `PerMonitorV2` DPI
+  awareness. `run_app` still calls `SetProcessDpiAwarenessContext` with `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` as
+  a fallback before opening windows. Without the manifest, system dialogs lose visual styles and process DPI awareness
+  starts only when `run_app` runs. In `build.rs`, link a compiled `.res` file with `cargo:rustc-link-arg-bins` to embed
+  your manifest, icon, and version info. Both `link.exe` and `lld-link` accept a `.res` file without `mt.exe`. The
+  manifest `nsh package` embeds is:
+
+  ```xml
+  <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <dependency>
+      <dependentAssembly>
+        <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+      </dependentAssembly>
+    </dependency>
+    <application xmlns="urn:schemas-microsoft-com:asm.v3">
+      <windowsSettings>
+        <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      </windowsSettings>
+    </application>
+  </assembly>
+  ```
+
+- **Process exit and cleanup.** Once the UI thread starts, `nsh_platform_windows::run_app` ends the process with
+  `std::process::exit` while that thread stays parked. Parking the UI thread avoids deadlocks in graphics drivers that
+  release thread-local device resources under the Windows loader lock. Once running, `run_app` does not return on
+  Windows. Code after it and `Drop` guards in `main` never run. On macOS and Linux, `run_app` normally returns so
+  `main` can finish cleanup. Put shutdown cleanup in `on_app_quit` from `nsh_core::element::desktop`. The engine awaits
+  all `on_app_quit` futures together for at most `QUIT_TIMEOUT` (200 ms) before stopping. For confirmation prompts or
+  longer work before exit, register `on_quit_request` and call `quit()` when ready
+  ([Quitting](../modules/nsh-desktop.md#quitting)).
+- **Notifications and `--nsh-unregister`.** `run_app` always sets `AppOptions::notifications` to `true`. Set
+  `AppOptions::app_id` to your own identifier instead of the default `"com.longbridge.nsh.host"`. When your app uses
+  notifications, Windows registers that id under `HKEY_CURRENT_USER`. If your `main` parses command-line arguments, let
+  `--nsh-unregister` reach `run_app` with the same `app_id`. In a custom installer's uninstall step, invoke the
+  executable with `--nsh-unregister` to remove that registration, and the `schemes` and `file_types` of the same
+  `AppOptions`, without opening a window, as described in
+  [Packaging](#packaging).
 
 ## Embedding in a Win32 app
 
@@ -201,9 +269,15 @@ while the app's others stay; classes such as `bg-primary` restyle at once, and a
 (`None` gives the app its own theme back; a file that does not parse is an error and changes nothing).
 
 Native components are registered with `AppView::register_component`; see
-[Native components](./native-components.md#registering-on-windows-rust). `set_ui_sets(sets)` sets the UI sets every
-engine serves: NSH's (`nsh_base::registry()`) and your crates' (`my_app::registry()`, which `#[native_module]`
-makes), so the TSX a view loads imports your Rust components and modules too.
+[Native components](./native-components.md#registering-on-windows-rust). A component that returns an embedded `AppView`'s
+`hwnd()` from `NativeComponent::window` stacks in your window's composition in view order: your content drawn after the
+component (dialogs, menus, later siblings) covers it, and a component inside a rounded clipping parent is clipped to the
+same corners. The embedded view's own web views and composed components stack inside it. Its window stays for focus,
+IME, UI Automation and input, and yields the pointer to your window where your content covers the component. A plain
+Win32 host that places an `AppView::new(Some(parent), ..)` with `MoveWindow` keeps its child window and opaque
+background. `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
+(`my_app::registry()`, which `#[native_module]` makes), so the TSX a view loads imports your Rust components and modules
+too.
 
 ## Presenting from Rust
 
@@ -237,6 +311,10 @@ closes only that window, and closing the last one quits only when the app's quit
 
 ### Keyboard
 
+Windows input tools can send a Unicode character to the focused field or a view listening for `onTextInput`
+with `WM_UNICHAR`. Sending `UNICODE_NOCHAR` first checks support without inserting text. For `WM_CHAR`,
+both halves of a character such as 😀 must reach the same input in the same window.
+
 | Keys | Do |
 |---|---|
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
@@ -250,6 +328,9 @@ closes only that window, and closing the last one quits only when the app's quit
 | F11, Alt+F4 | Full screen for the window with the keyboard focus, if it can be resized and maximized; close the window (`nsh package` and `nsh run` apps) |
 | Ctrl+R, F5 | Reload the latest build (`nsh run`) |
 
+In selectable text and `RichEditor`, double-click a Chinese or Japanese word to select it. Windows uses its
+system dictionary: double-clicking 择 in 选择这一句话 selects 选择.
+
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports
 what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; pasted text is not reported.
@@ -260,16 +341,25 @@ and scrolling; Alt+F4, F11 and Ctrl+Q cannot be bound.
 Different, or not supported:
 
 - **`WebView`**: a page inside a view with a 3D transform (perspective) is not shown, and a `backdropFilter` over a
-  page does not blur it. `baseUrl` takes `http(s)` URLs. A native component that brings a window of its own
+  page does not blur it. `baseUrl` takes `http(s)` URLs and those of a scheme the web view serves. A native component that brings a window of its own
   stays above everything NSH draws.
 - **Video**: the formats the installed codecs decode; the control bar always shows with `controls`.
 - **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform.
 - **`borderCurve: "continuous"`** smooths view backgrounds, borders, shadows and clips. Separate native surfaces
   such as WebView2 keep circular corners.
 - **Text**: color emoji from COLR fonts only; small caps only where the font has them.
-- **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text
-  fields. A right click opens the edit menu (Undo, Cut, Copy, Paste, Delete, Select All), as on selectable text (Copy,
-  Select All).
+- **Text inputs**: a finger's tap on an `Input` or an `Editor` opens Windows' touch keyboard, if Settings > Time &
+  language > Typing > Touch keyboard lets it (by default, when no keyboard is attached); `focus()` does not. Keyboard
+  types and autofill do not apply. Tab moves between text fields. A right click opens the edit menu (Undo, Cut, Copy,
+  Paste, Delete, Select All), as on selectable text (Copy, Select All).
+  When a screen reader moves by character in an `Input` through UI Automation, it steps over a letter with
+  combining marks or a joined emoji in one move.
+  Case-insensitive searches through UI Automation match Greek `Σ`, `σ` and `ς` and keep the original spelling
+  in the result.
+  In a multiline `Input`, screen readers using UI Automation can move by the lines shown on screen, including
+  automatic wraps. Moving by paragraph still follows the line breaks in the text.
+  In a non-password `Input` or an alert's text field, a screen reader can also ask which end of a selection
+  holds the caret and whether the field has keyboard focus.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also

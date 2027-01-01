@@ -17,7 +17,8 @@
   `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
   font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
   the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
-  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
+  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform` (`capitalize` starts words where browsers do: after
+  any punctuation or symbol but an apostrophe, a middle dot or `_` inside a word; `style::capitalize`), `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
@@ -27,7 +28,13 @@
   encoder writes the run's `-webkit-font-smoothing` CSS, which affects rendering in browsers on macOS. Web inputs
   also inherit the setting.
   macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
-  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
+  the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`): the core
+  tries the scale the text's size at full scale gives and a few around it (`text_measure.rs` `fitted`). Only the
+  smallest scale tells that a text fits at none. It goes first when the whole lines the box has room for say that the
+  text may not fit, and with hard line breaks. A text on one line goes by its widths otherwise, and any other goes to
+  the smallest once the estimate does not fit. So a text that fits at none is typeset no more often than by a
+  bisection. Fonts are not as wide as their size says and line heights are
+  rounded, so a size measured at one scale only suggests that of another.
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
@@ -52,6 +59,20 @@
   so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
   (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
   width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
+  A cut line is never drawn wider than its box. `CTLineCreateTruncatedLine` picks the cut as if the text ended there,
+  where the system font sets a fullwidth mark (`，`, `。`) of a Chinese or Japanese text half as wide, then draws the
+  mark whole before the ellipsis, half an em too far: macOS and iOS cut with `core_text::truncated_line`, which moves
+  the cut back until the line fits. It also lets the line be wider by the whitespace that ends the text: a line cut
+  at its end is cut to a width less by it (`core_text::truncated_rest`), and one cut in its middle moves back by it.
+  On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
+  the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
+  though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
+  A box sized by its content holds that line and its `…`, typeset once more to know their width (still capped by
+  any width constraint). A line that wraps holds the rest of its paragraph, cut at the box, so the box takes all the
+  width there is, as on the web, and nothing else is typeset; as wide as the words before the break, it would cut the
+  line a second time.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line, and a box sized by its
+  content is as wide as that line, up to the width there is.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -81,8 +102,11 @@
   it prepares in batches (`TextEngine::prepares_in_batches`) and there are 8 or more, prepares them with one
   `TextEngine::prepare_batch` call: each distinct text once, a text whose state the commit already has takes that
   state without a request, and the results are shared like the others. CoreText says so and prepares a batch of 32 texts
-  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). The other
-  engines prepare one text at a time, as layout first needs it.
+  or more on up to four threads, at least 8 texts each (its font and paragraph-style caches are behind locks). Android
+  prepares a batch of 24 texts or more on up to four threads, the engine's and workers that live as long as it; each
+  takes the next text when it is done with one, as a phone's cores differ several times in speed. The other engines
+  prepare one text at a time, as layout first needs it. The texts a scroll view holds back are not in such a batch:
+  they are estimated, and measured one by one as their views are made (`Core::measure_for_real`).
 - **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
   `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
   default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
@@ -119,6 +143,27 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A fixed `lineHeight` is the distance from one line to the next on macOS and iOS, as in a browser. CoreText would add
+  the font's line gap below every line (8 points for 16-point Hiragino Sans), so the paragraph style limits the space
+  there (`MaximumLineSpacing`), and `core_text::LineExtent` leaves the gap out of the lines' boxes. The line heights the
+  style asks for are a hair smaller than `lineHeight` (`core_text::LINE_HEIGHT_SLACK`): a line that is exactly as tall
+  by itself otherwise keeps its font's metrics, and CoreText drops it from the end of a box as tall as the lines. That
+  hair is the space between the lines, or it would add up to room at the end of the box, where CoreText would break one
+  more line for nothing. Lines that an inline element can make taller keep `lineHeight` as it is, and their box is as
+  tall as they come out.
+- Under a fixed `lineHeight` CoreText places a baseline a whole number of points below its line's top. Laying a text out
+  on macOS and iOS then moves all its lines together to the device pixel a browser has them on
+  (`core_text::strut_baseline`, CSS's half-leading as Blink rounds it: the ascent and descent to device pixels, the half
+  above them down to one, the font's line gap left out), so 12/16 text of the system font stands at 12.5 on a 2x screen,
+  not at 13. The lines' boxes stay, and with them the carets and selections. An attachment that would stick out of its
+  line, or that grows it, keeps the whole text where CoreText placed it. The engine reads the screen's scale from the
+  `DeviceScale` it shares with its surface, which sets it before it tells the core of a new pixel ratio; the core then
+  prepares every text again (`Core::pixel_ratio_changed`).
+- A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
+  AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
+  out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
+  coming to it measures it with and without its limit, and only then are the hint's nodes made. They are released when
+  the pointer leaves. A hint of the app's on the text or around it (a `tooltip`, a link's URL) goes first.
 - Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
   not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
@@ -253,26 +298,36 @@
   innermost one's index. The core lists a cell's texts with `selection::list_texts`, which macOS and the headless
   backend also use for an area; the other backends still walk their views themselves. An end outside a list item
   leaves its field out. The web does not report them yet.
-- **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`, the host prop
-  `Prop::SelectionMenu`, `ViewProps::selection_menu`) takes `nsh/desktop`'s `MenuItem`s, each running its `onSelect`;
-  they go after the system's items, which always stay. The core keeps plain items and separators
-  (`desktop::MenuItem::selection_menu`: inline sections expanded; submenus, roles, shortcuts and check marks left
-  out; no leading, trailing or repeated separators); a chosen item is reported as the root's `Menu` event with its id,
-  as a menu's (nsh-js keeps the functions by the view's id and frees them with it; Rust's live with the binding). The
-  outermost area's items are the selection's. macOS appends them to the secondary-click menu (`text::context_menu`,
-  built by `chrome::menu`), Windows and GPUI to their popup (`selectable_view::context_menu`), GTK as a section of
-  the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
-  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
-  15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`), with their icons
-  (`loadIcons`: AOSP's toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for
-  an item without one). The web shows the browser's menu alone: the browser's renderer drops the prop.
+- **Selection menu**: `contextMenu` on a selectable view (Rust `Element::context_menu`; the host prop
+  `Prop::ContextMenu`; `ViewProps::context_menu: Option<Arc<[MenuItem]>>`) replaces the platform's selection menu when
+  set. Unset, each platform's own menu opens as it does today: macOS, Windows and GPUI build their secondary-click
+  menu (`text::context_menu`, `chrome::menu`; Windows and GPUI `selectable_view::context_menu`), GTK opens the edit
+  popover (`edit_menu`), iOS 16 and later shows the edit menu
+  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; iOS 15's `UIMenuController` shows the system's items
+  alone), and Android opens the floating `ActionMode` with Copy, Select All, Share and `PROCESS_TEXT` actions
+  (`SelectableView.showToolbar`). Set to `nsh/desktop`'s `MenuItem`s, the app's menu replaces the system menu entirely,
+  with no automatic item merged: the core keeps plain items, separators and the Copy / Select All roles
+  (`desktop::MenuItem::context_menu`: inline sections expanded; other roles, submenus, shortcuts and check marks left
+  out; no leading, trailing or repeated separators). The roles keep the platform's labels and act on the selection.
+  Each app action runs its `onSelect` (nsh-js keeps the functions by the view's id and frees them with it; Rust's live
+  with the binding), reported as the root's `Menu` event with its id, as a menu's. An empty list shows no
+  menu, for an app that draws its own bar of actions over the selection (from `onSelectionChange`'s `pageBounds`); the
+  highlight, the handles, copying, `clearSelection()`, `selectAll()` and `onSelectionChange` stay. The outermost
+  area's menu is the selection's. macOS builds the app-only menu with `chrome::popup_menu`, Windows and GPUI pass the
+  app's items alone to their popup, GTK builds the popover from `app_menu` alone, iOS 16's `menu_with` uses the app's
+  items alone (groups between separators are inline sections; iOS 15 shows no menu when `contextMenu` is set), and
+  Android's `SelectableView.onCreateActionMode` adds only the app's items (`encode.rs` `context_menu`, a count of `-1`
+  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: the
+  toolbar shows them in its overflow, for items of the group `android.R.id.textAssist` alone, so an item with an icon
+  is in that group; ColorOS's leaves a gap for an item without one).
+  The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new
   text is mounted with the layout, so a word fading in, or shown after waiting hidden, costs one draw, not a new layout
   of its paragraph. macOS draws again only the lines of the characters drawn otherwise
-  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again.
+  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again; the terminal
+  keeps its measurements then, as a span cut there never changes a width (`TextEngine::shapes_across_paint_spans`).
 - **Span states**: a nested `<Text>` has no view to report its interaction states, so the core takes them from the
   events of its link. A span whose classes or state styles read `hover:` is a link hearing `MouseEnter` /
   `MouseLeave` (as a hinted one: no press, no stop of Tab, none inside a span taking presses), and a link reading
@@ -333,8 +388,11 @@
   moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
   across differing shifts (keeping default shaping without `SetTypography`, so kerning stays identical across
   paragraphs), grows the line by the shifted font's extent (without shifting half-leading on fixed `lineHeight`), and
-  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux), GPUI and the terminal draw
-  shifted runs on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote
+  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux) places each shifted run's box
+  with a rise and a line height (`shifted_box`, `natural_line_heights`), so the line grows to hold the run's line box, or
+  with a fixed `lineHeight` only where its font reaches past that; `LinuxLayout` raises the run's baseline, which glyphs,
+  backgrounds and decorations follow. GPUI and the terminal draw shifted runs on the baseline so far (their attachments
+  shift). `TextView` sets `super` on `<sup>` and footnote
   references and `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub`
   from the app's part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
@@ -360,7 +418,11 @@
 - **Inline attachments**: any other element inside a `<Text>` (also inside its spans) is an attachment: laid out as its own
   layout root in the text's content width (`update_attachments`, `attachment_space`), as CSS lays out an `inline-block`
   in its containing block: its percentages are of that width, it shrinks to fit it (its own max-content width when
-  narrower, its min-content width at least) and takes its content's height. The width is that of the text's last final
+  narrower, its min-content width at least) and takes its content's height. Views that only wrap one the app made are
+  as wide as that one: a render's placeholder, JS's holder in it, and a component's own box that passes its position on
+  (`Element::__pass_position`: the view that takes the press on `TextView`'s images). There the app's view counts
+  (`Core::attachment_content`): its percentages are of the text's width (`LayoutTree::fix_percentages`), and its
+  `verticalAlign` and `copyText` are the attachment's. The width is that of the text's last final
   layout (`TextContext::attachment_width`), max-content before it has one: `flush_text` lays the attachments out again
   when the text's content box has another width (`fit_attachments`), and when one of them changes size it skips that
   final layout, builds the text again and lays it out in another round of the commit (`attachments_resized`), so the
@@ -394,7 +456,8 @@
   font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
   The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
   (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
-  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline; Android gives
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline (a line cut
+  with an ellipsis too, by the metrics of the line it replaces, which CoreText placed); Android gives
   a line with no larger run or attachment the strut's box (`TextLayouts.Strut`). CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's
@@ -426,3 +489,14 @@ Selecting a range in an element's displayed text uses the enclosing
 selectable view's selection, including its copy behavior and `onSelectionChange`.
 `SelectionModel::select_range` sets UTF-16 positions directly for this path and
 clamps offsets out of surrogate pairs.
+
+- **macOS calibrated ASCII fast path, parallel pre-measurement & layout-cache byte budget**: on macOS
+  (`nsh-platform-macos/src/text/ascii.rs`), single-span natural-line-height printable-ASCII labels and simple-word
+  `[A-Za-z0-9 ]` paragraphs calibrate exact CoreText advances, pair deltas, and line step lazily per `FontKey` (falling
+  back lazily to full CoreText via `OnceLock` for ligatures, wrapping edge cases, truncation, hit-testing, selection, or
+  main-thread draw), and stamp cached CoreGraphics BGRA glyph bitmaps directly into locked off-thread IOSurfaces.
+  `CoreTextEngine::prepare_batch_for_widths` (used by `remeasure_changed_texts` and `flush_text`) dispatches non-ASCII
+  and long paragraphs on up to 8 warm GCD threads (`DispatchQueue::apply_f`) and pre-measures known widths so
+  `CoreTextEngine::measure()` hits the cached `CTFrame` in O(1). In `nsh-core`, `MeasureCache::laid` enforces both an
+  entry cap (`LAYOUTS = 2048`) and a UTF-8 byte budget (`LAYOUT_BYTES = 80_000`) per generation so long multi-script
+  paragraphs animating across font sizes do not retain unbounded native `CTLine`/`CTRun` trees.

@@ -1,16 +1,165 @@
 ---
 title: nshm
-description: "nshm（NSH 模块）：任何 Native Shell 应用都能用 nsh add 安装的组件、模块和类，可以是 Rust crate 或纯 TSX；版本、锁文件、共享安装、平台 nshm，以及如何编写和发布。"
+description: "nshm（NSH 模块）：在 ext/ 里编写应用自己的 Rust 并从 TSX 导入，或用 nsh add 安装别人发布的组件、模块和类；版本、锁文件、nsh-extra、平台 nshm，以及如何编写和发布。"
 order: 20
 group: rust
 ---
 
 # nshm
 
-**nshm**（NSH 模块）为 Native Shell 应用提供组件、模块和类，就像 crate 为 Rust 程序提供代码。它有两种：
+**nshm**（NSH 模块）是一组可以导入 Native Shell 应用的组件、模块和类。应用有两种方式得到 nshm：
+
+- **在 `ext/` 里自己写。** TSX 应用就这样加入自己的 Rust，大多数应用从这里开始。代码留在应用的仓库里，不需要发布。见[应用自己的 Rust](#应用自己的-rustext)。
+- **安装别人发布的。** 用 `nsh add` 安装现成的组件和功能，包括 NSH 官方的 [`nsh-extra`](#nsh-extra)。见[使用 nshm](#使用-nshm)。
+
+两种 nshm 在 TSX 里的导入方式相同。
+
+## 应用自己的 Rust：`ext/`
+
+需要自己写 Rust 的 TSX 应用（扫描器、解析器、数据库、原生视图）把 Rust 放在 `ext/`，与 `src/` 并列：`src/` 放应用的 TSX，`ext/` 放它的 Rust，每个目录一个 nshm crate。应用在 `nsh.json` 的 `"dependencies"` 里按路径列出每个 crate，TSX 像导入其他 nshm 一样导入它。
+
+新应用用 `mixed` 模板创建：
+
+```sh
+nsh init my-app --template mixed
+```
+
+已有的应用，先新建 crate 并加上 `nsh-core`：
+
+```sh
+cargo new --lib ext/my-app-native
+cargo add nsh-core --manifest-path ext/my-app-native/Cargo.toml
+```
+
+编写 Rust 代码，并在 `#[native_module]` 里注册 TSX 可以导入的内容：
+
+```rust
+// ext/my-app-native/src/lib.rs
+use nsh_core::prelude::*;
+
+/// Text helpers.
+#[module]
+pub struct Format;
+
+#[module]
+impl Format {
+    /// "once", "twice", "3 times".
+    pub fn times(count: u32) -> String {
+        match count {
+            1 => "once".to_owned(),
+            2 => "twice".to_owned(),
+            n => format!("{n} times"),
+        }
+    }
+}
+
+#[native_module("my-app-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<Format>();
+}
+```
+
+把这个 crate 记录到 `nsh.json`：
+
+```sh
+nsh add --path ext/my-app-native
+```
+
+然后在 TSX 里导入它。`nsh` 会根据 Rust 签名生成 TypeScript 声明，并把 crate 构建进应用：
+
+```tsx
+// App.tsx
+import { mount, signal, Text, View } from "nsh";
+import { Format } from "my-app-native";
+
+function App() {
+  const count = signal(1);
+  return (
+    <View class="flex-1 items-center justify-center" onPress={() => count.set(count() + 1)}>
+      <Text class="text-foreground">{`Opened ${Format.times(count())}`}</Text>
+    </View>
+  );
+}
+
+mount(() => <App />);
+```
+
+crate 也可以导出类，以及必须原生的视图组件（[Rust nshm](#rust-nshm)）。需要权限或系统库时，在 crate 自己的 `Cargo.toml` 里声明（[打包的应用需要什么](#打包的应用需要什么)）。它还可以[封装原生 SDK](#封装原生-sdk)。
+
+这时应用的目录结构如下：
+
+```text
+my-app/
+├── App.tsx                    入口
+├── src/                       应用的 TSX 模块
+├── ext/                       应用的 Rust
+│   └── my-app-native/
+│       ├── Cargo.toml         nsh-core 和这个 crate 自己的依赖
+│       └── src/lib.rs         #[native_module("my-app-native")]
+├── nsh.json                   "dependencies": { "my-app-native": { "path": "ext/my-app-native" } }
+└── nsh.lock
+```
+
+磁盘占用分析工具 [Disktree](https://github.com/huacnlee/disktree) 就是这样构建的：界面是 `App.tsx` 和 `src/` 里的 TSX，文件系统扫描、SQLite 索引和删除文件是 `ext/disktree-native` 里的 Rust：
+
+```json
+// nsh.json
+{
+  "name": "disktree",
+  "dependencies": {
+    "disktree-native": { "path": "ext/disktree-native" }
+  }
+}
+```
+
+```rust
+// ext/disktree-native/src/lib.rs（节选）
+mod scanner;
+
+use nsh_core::prelude::*;
+
+/// Scans, browses and removes entries using the native disk index.
+#[module]
+pub struct DiskTree;
+
+#[module]
+impl DiskTree {
+    /// Runs a filesystem operation with a JSON payload and returns its JSON result.
+    pub async fn request(route: String, body: String) -> Result<String, String> {
+        // async fn 在 TSX 中返回 Promise；blocking 让文件系统操作不占用 UI 线程。
+        blocking(move || scanner::dispatch(&route, &body)).await
+    }
+}
+
+#[native_module("disktree-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<DiskTree>();
+}
+```
+
+```ts
+// src/runtime.ts
+import { DiskTree } from "disktree-native";
+
+const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path })));
+```
+
+为什么用 `ext/`，而不是把应用根目录做成 crate（`"rust": "."`）：
+
+- **与其他 nshm 一样。** 应用自己的 Rust 和安装的 nshm 用同样的方式列出、锁定和构建；以后把 `ext/` 里的 crate 发布到 crates.io 或单独的仓库，只需改它在 `nsh.json` 里的条目。
+- **每个 crate 独立。** 它有自己的 `Cargo.toml`、依赖和测试（在它的目录里 `cargo test`），并在 `~/.nsh/builds` 里优化构建一次，直到它改变。应用根目录仍是 TSX 项目。
+- **接口小。** TSX 只能通过 `#[native_module]` 注册的内容访问 Rust，声明由 Rust 签名生成（`.nsh/types/<crate>.d.ts`），边界有类型，评审时一目了然。
+
+把 crate 的 `Cargo.lock` 一起提交：在一份新检出的代码里，第一次构建从它锁定的版本开始。`ext/` 里有多个 crate 时，把它们放进同一个 Cargo workspace，共用一个锁文件；各有各的锁文件时，构建不会采用其中任何一个。
+
+用同样的步骤可以再加 crate。界面留在 TSX，需要原生性能、平台能力或 crates.io 生态的部分放进 Rust。
+
+## 使用 nshm
+
+发布的 nshm 让功能不必成为 NSH 的一部分，也能交到需要它的应用手中：它按自己的节奏发布，只有安装它的应用才承担它的体积、构建时间和依赖。它有两种：
 
 - **Rust nshm** 是一个 Rust crate，发布在 crates.io 或 Git 上。应用可以在 TSX 和 Rust 中使用它：同一份实现，在每个平台上都是原生的。
-- **TSX nshm** 是用版本标签发布的 Git 仓库里的 TSX。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
+- **TSX nshm** 是 TSX 代码，发布为带版本标签的 Git 仓库，或发布到 crates.io。它被打进应用的 bundle，所以只用 TSX nshm 的应用不需要 Rust，nshm 也随应用的包和 OTA 更新一起发布。
 
 例如 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy) 为应用带来 [Omarchy](https://omarchy.org) 的风格：按钮、输入框、菜单、对话框、表格和图表，并随系统的 Omarchy 主题实时切换。
 
@@ -85,10 +234,6 @@ pub fn App() -> impl IntoElement {
 }
 ```
 
-nshm 让功能不必成为 NSH 的一部分，也能交到需要它的应用手中：它按自己的节奏发布，只有安装它的应用才承担它的体积、构建时间和依赖。
-
-## 使用 nshm
-
 `nsh add` 可以从 crates.io、GitHub、任意 Git 地址或本地目录安装 nshm：
 
 ```sh
@@ -118,7 +263,7 @@ nsh update nsh-omarchy     # 只更新这一个
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
-每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。
+每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自 Git 的是 `github.com/acme/ui/<提交>/`。Git nshm 按提交安装，所以即使标签后来移动过，每次构建用的仍是 `nsh.lock` 锁定的提交。用 `--path` 添加的目录就地读取。
 
 如果某个目标平台的 Rust 依赖全部来自已安装的 nshm，框架会在 `~/.nsh/builds` 中以优化方式构建一次，供使用相同 nshm 的应用共享。第一次 `nsh run` 之后，直到 nshm 或 nsh 有更新才需要重新编译。切换到这个平台时，其他平台链接应用自有 crate 所用的本地 Cargo 工作区会保留。共享构建连续 30 天未使用后会被清理。
 
@@ -157,6 +302,7 @@ nsh add nsh-extra --features camera
 `nsh.lock` 在每个 target 上都一样。`nsh run`、`nsh dev` 和 `nsh package` 为它们构建的 target 链接 nshm，`nsh test`
 为它运行的 target 链接（无头运行时是本机的系统）。`nsh check`、`nsh build`、`nsh publish` 和 `nsh dev --server-only`
 面向所有 target，链接所有 nshm，因此应用的 TSX 会按 nshm 的声明检查，为其他 target 运行命令时 `.nsh/types` 也保留这些声明。
+在还没有写过声明的新检出代码里，这个命令会写入它所链接内容的声明。
 
 在不带这个 nshm 的 target 上，它的模块不存在。静态 `import` 它会让构建失败，除非像上面那样用 `"resolve"` 的 `"alias"`
 给这个标识一个替身：只有不带这个 nshm 的 target 用替身，其他 target 导入模块本身。`import()` 它在每个 target 上都能构建，
@@ -174,7 +320,7 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 |---|---|---|
 | `camera` | `Camera` | 在 iOS 和 Android 上用系统相机拍一张照片 |
 | `location` | `Location` | 在用户允许后读取设备位置，支持 macOS、iOS、Android、Windows 和 Web |
-| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片 |
+| `photos` | `Photos` | 在用户允许后读取 iOS 上用户最近的照片，并让用户选择一个视频 |
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS、Windows 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
@@ -268,6 +414,39 @@ Photos.on("change", () => refreshStrip());
 - 声明了 `"capabilities"` 的应用用 [`"picker": true`](./sandbox-and-capabilities.md#picker) 授予 `Photos`，和 `Picker` 用的是同一项能力：除 `access()` 外的每个函数都会先检查它。
 
 开启这个 feature 后，打包的 iOS 应用会带上相册的用途说明（应用可以在 `ios.infoPlist` 里写自己的 `NSPhotoLibraryUsageDescription` 文案）。Rust 代码使用 `nsh_extra::photos`；用 `set_backend` 设置的 `PhotosBackend` 会代替系统相册应答（嵌入方自己的相册，或测试的照片）。
+
+#### 选择视频
+
+`Photos.pickVideo()` 显示系统的照片选择器，只列出用户的视频，并以用户选中的那个 resolve；用户取消时为 `null`。它不需要相册权限，所以应用不用询问。
+
+```tsx
+import { signal, Text, Video, View } from "nsh";
+import { Photos } from "nsh-extra";
+
+function Clip() {
+  const src = signal("");
+  const pick = async () => {
+    const video = await Photos.pickVideo();
+    // video.size 以像素计，方向已摆正；video.duration 以秒计。
+    if (video) src.set(URL.createObjectURL(video.file));
+  };
+  return (
+    <View>
+      <View onPress={pick}><Text>选择视频</Text></View>
+      <Video src={src()} class="h-80" />
+    </View>
+  );
+}
+```
+
+- `file` 是一个 `File`，带视频的名称、类型和字节数。字节留在磁盘上，所以几百 MB 的视频不会占满应用的内存；应用不再持有这个 `File` 后，文件随之删除。不再需要时撤销它的 object URL。
+- 视频的元数据里可能有拍摄地点。把视频交给他人之前请将其去除。
+- 选择器关闭之后 promise 才 resolve：只存在 iCloud 上的视频会先下载，HEVC 视频会转换为 H.264，较长的视频需要一些时间。请在界面上显示应用正在等待。
+- 视频读取失败时 reject；设备没有足够空间时错误码是 `ENOSPC`。取消始终是 `null`。同一时间只显示一个选择器。
+- 目前在 iOS 上可用。其他平台以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；桌面应用用 `FileDialog.openFile` 选择视频，Web 应用用 `Picker.pickFiles`。
+- 和 `Photos` 的其他函数一样需要 `picker` 能力。
+
+Rust 代码调用 `nsh_extra::photos::pick_video`，得到的 `PickedVideo` 包含 `file`（带字节和以像素计的尺寸）和 `duration`；`PhotosBackend` 用它的 `pick_video` 应答。
 
 #### 内嵌的照片选择器
 
@@ -583,74 +762,6 @@ await app.waitFor("text:hello");
 await app.fake("nsh-extra/speech", "end");
 ```
 
-## 应用自己的 Rust：`ext/`
-
-需要自己写 Rust 的 TSX 应用（扫描器、解析器、数据库、原生视图）把 Rust 放在 `ext/`，与 `src/` 并列：`src/` 放应用的 TSX，`ext/` 放它的 Rust，每个目录一个 nshm crate。应用在 `nsh.json` 的 `"dependencies"` 里按路径列出每个 crate，TSX 像导入其他 nshm 一样导入它。`nsh init --template mixed` 创建的就是这种结构。
-
-```text
-my-app/
-├── App.tsx                    入口
-├── src/                       应用的 TSX 模块
-├── ext/                       应用的 Rust
-│   └── my-app-native/
-│       ├── Cargo.toml         nsh-core 和这个 crate 自己的依赖
-│       └── src/lib.rs         #[native_module("my-app-native")]
-├── nsh.json                   "dependencies": { "my-app-native": { "path": "ext/my-app-native" } }
-└── nsh.lock
-```
-
-磁盘占用分析工具 [Disktree](https://github.com/huacnlee/disktree) 就是这样构建的：界面是 `App.tsx` 和 `src/` 里的 TSX，文件系统扫描、SQLite 索引和删除文件是 `ext/disktree-native` 里的 Rust：
-
-```json
-// nsh.json
-{
-  "name": "disktree",
-  "dependencies": {
-    "disktree-native": { "path": "ext/disktree-native" }
-  }
-}
-```
-
-```rust
-// ext/disktree-native/src/lib.rs（节选）
-mod scanner;
-
-use nsh_core::prelude::*;
-
-/// Scans, browses and removes entries using the native disk index.
-#[module]
-pub struct DiskTree;
-
-#[module]
-impl DiskTree {
-    /// Runs a filesystem operation with a JSON payload and returns its JSON result.
-    pub async fn request(route: String, body: String) -> Result<String, String> {
-        // async fn 在 TSX 中返回 Promise；blocking 让文件系统操作不占用 UI 线程。
-        blocking(move || scanner::dispatch(&route, &body)).await
-    }
-}
-
-#[native_module("disktree-native")]
-fn native(registry: &mut Registry) {
-    registry.module::<DiskTree>();
-}
-```
-
-```ts
-// src/runtime.ts
-import { DiskTree } from "disktree-native";
-
-const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path })));
-```
-
-为什么用 `ext/`，而不是把应用根目录做成 crate（`"rust": "."`）：
-
-- **与其他 nshm 一样。** 应用自己的 Rust 和安装的 nshm 用同样的方式列出、锁定和构建；以后把 `ext/` 里的 crate 发布到 crates.io 或单独的仓库，只需改它在 `nsh.json` 里的条目。
-- **每个 crate 独立。** 它有自己的 `Cargo.toml`、依赖和测试（在它的目录里 `cargo test`），并在 `~/.nsh/builds` 里优化构建一次，直到它改变。应用根目录仍是 TSX 项目。
-- **接口小。** TSX 只能通过 `#[native_module]` 注册的内容访问 Rust，声明由 Rust 签名生成（`.nsh/types/<crate>.d.ts`），边界有类型，评审时一目了然。
-
-用 `cargo new --lib ext/<name>` 新增 crate，写上 `#[native_module("<name>")]`，再运行 `nsh add --path ext/<name>`。界面留在 TSX，需要原生性能、平台能力或 crates.io 生态的部分放进 Rust；必须原生的视图也可以由 crate 导出为组件（[Rust nshm](#rust-nshm)）。
-
 ## 编写 nshm
 
 ### Rust nshm
@@ -783,6 +894,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlistStrings` | 这些键在其他语言下的文字，与 `ios.infoPlistStrings` 相同 |
 | `macos.entitlements` | macOS 应用的 entitlements |
 | `android.permissions` | `<uses-permission>` 元素，写法与 `nsh.json` 相同（`CAMERA` 即 `android.permission.CAMERA`），支持字符串或 `{ name, maxSdkVersion?, usesPermissionFlags? }` 对象（例如 `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`） |
+| `android.features` | `<uses-feature>` 元素，写完整名称，支持字符串（必需）或 `{ name, required? }` 对象。声明了 `CAMERA` 但没有相机也能工作的 nshm 加上 `{ name = "android.hardware.camera", required = false }`，并为 `CAMERA` 同时对应的 `android.hardware.camera.autofocus` 加上同样的一条，Google Play 就会继续把应用提供给没有相机的设备（[硬件特性](./packaging.md#硬件特性)） |
 | `android.queries` | manifest `<queries>` 里的 `<intent>`、`<package>`、`<provider>` 元素 |
 | `android.application` | `<application>` 里的 `<service>`、`<receiver>`、`<provider>`、`<activity>`、`<meta-data>` 元素；`${applicationId}` 是应用的包名，其他占位符取应用的 `android.manifestPlaceholders` |
 | `android.libraries` | Java 库：jar、Android 库（`.aar`）和 dex 文件，路径相对于 crate 的 `Cargo.toml`，打包方式与 `nsh.json` 的 `android.libraries` 相同（[Java 代码](./packaging.md#java-代码)） |
@@ -799,7 +911,7 @@ crate 不能设置 `android.manifestPlaceholders`，设置了会报错：占位�
 两个 crate 带了同一个 Android 库的不同版本时，用应用在自己的 `android.libraries` 里列出的那个版本。两个库定义了同名资源时，
 应用列出的库优先，其次是 crate 名排序靠前的（[Java 代码](./packaging.md#java-代码)）。
 
-应用自己的 `nsh.json` 优先：它设置过的键保留它的值，数组（例如 `UIBackgroundModes`）合并，`android.permissions` 里列出的权限也保留应用自己的属性（覆盖 crate 和 AAR 库的声明；NSH 为自身内置功能声明的权限始终保持无条件声明）。多个 crate 或 AAR 库声明同一权限时，`maxSdkVersion` 取更宽的范围（省略表示适用全部 API 级别）。两个 crate 给同一个键设置了不同的值（例如两段不同的相机用途说明），或多个 crate / AAR 库对同一 Android 权限设置了不同的 `usesPermissionFlags`（包括设置 `"neverForLocation"` 与省略的差异）时，由应用在 `ios.infoPlist`、`ios.entitlements`、`macos.infoPlist`、`macos.entitlements` 或 `android.permissions` 里写这个键来决定；应用没写之前，Android 构建（打包与 `nsh run --target android`）或对应 Apple 平台的打包会报错并指出冲突双方。NSH 自己设置的键（包标识、版本等）不能由 crate 设置。
+应用自己的 `nsh.json` 优先：它设置过的键保留它的值，数组（例如 `UIBackgroundModes`）合并，`android.permissions` 里列出的权限也保留应用自己的属性（覆盖 crate 和 AAR 库的声明；NSH 为自身内置功能声明的权限始终保持无条件声明）。多个 crate 或 AAR 库声明同一权限时，`maxSdkVersion` 取更宽的范围（省略表示适用全部 API 级别）；其中任何一个要求某个硬件特性，它就是必需的，除非应用在 `android.features` 里列出了它。两个 crate 给同一个键设置了不同的值（例如两段不同的相机用途说明），或多个 crate / AAR 库对同一 Android 权限设置了不同的 `usesPermissionFlags`（包括设置 `"neverForLocation"` 与省略的差异）时，由应用在 `ios.infoPlist`、`ios.entitlements`、`macos.infoPlist`、`macos.entitlements` 或 `android.permissions` 里写这个键来决定；应用没写之前，Android 构建（打包与 `nsh run --target android`）或对应 Apple 平台的打包会报错并指出冲突双方。NSH 自己设置的键（包标识、版本等）不能由 crate 设置。
 
 crate 翻译的是各 crate 在 `ios.infoPlist`（macOS 是 `macos.infoPlistStrings` 翻译 `macos.infoPlist`）里设置的键，按它们的措辞翻译；按应用开启的 feature 没有 crate 设置的键（例如所在 feature 没开），它的翻译会被略过并给出警告。应用只采用自己支持的语言的 crate 翻译，即 `locales` 里的语言或应用自己 `ios.infoPlistStrings`（`macos.infoPlistStrings`）里的语言（写一个空的 `{}` 就是只声明语言、不写自己的文字），所以 crate 可以带上很多语言，而不会给应用增加语言。应用自己设置了的键不采用任何 crate 的翻译，因为那些翻译说的不是应用自己的文字。两个 crate 对同一个键给出不同的翻译时，同样由应用在 `ios.infoPlistStrings`（`macos.infoPlistStrings`）里写这个键来决定。
 
@@ -856,7 +968,7 @@ fn main() {
 
 ### TSX nshm
 
-TSX nshm 是一个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
+TSX nshm 是一个文件夹，通常就是整个 Git 仓库，由其中的 `nsh.json` 描述：包名和版本、适用的 NSH 版本，以及导出的内容，即每个标识对应的 TSX 入口文件：
 
 ```json
 {
@@ -884,11 +996,50 @@ export function Badge(props: { label: string }) {
 
 导出的标识是包名本身或以它开头（`acme-badge`、`acme-badge/icons`），文件都在仓库之内。应用像导入自己的模块一样导入它，`nsh check` 用它的源码检查应用的 TSX。给版本打标签即发布（`git tag v0.1.0 && git push --tags`），标签的版本必须与 `nsh.json` 里的一致。
 
+`nsh add` 读取 Git 仓库根目录的 `nsh.json`。如果 nshm 放在大仓库的某个文件夹里，或者一个仓库有多个 nshm，就从各自的文件夹分别发布到 crates.io。在 `nsh.json` 旁放一个 `Cargo.toml` 和一个空的 `src/lib.rs`：
+
+```toml
+[package]
+name = "acme-badge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A rounded label for Native Shell apps"
+keywords = ["nshm"]
+include = ["nsh.json", "src/**"]
+```
+
+```json
+{
+  "nsh": ">=0.9",
+  "exports": { "acme-badge": "src/index.tsx" }
+}
+```
+
+这个 `nsh.json` 不写 `name` 和 `version`，它们取自 crate。用 `cargo publish` 发布后，应用运行 `nsh add acme-badge` 就能安装。crate 只用来携带 TSX，所以这些应用仍然不需要 Rust，但需要 NSH 0.9 或更高版本。
+
 Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports"` 的 `nsh.json`，写基于其原生模块的 TSX 辅助代码。这时它的名字和版本取自 crate。
+
+自带多语言界面文案的 TSX nshm 通过 `addTranslations` 加载译文，并在 `nsh/i18n` 的 `Translations` 接口中声明自己的 key，使带有 `locales/` 的宿主应用通过 `nsh check`（[包中的翻译](./i18n.md#translations-in-packages)）。
 
 ### 依赖
 
 nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写法与应用相同：来自 crates.io 或 Git，版本要求尽量宽到它能工作的范围，这样应用和它用到的其他 nshm 才能协调出同一个版本。已发布的 nshm 不能依赖本地目录，也不能写 `"targets"`：链接到哪些 target 由应用决定（[使用 nshm](#使用-nshm)）。某个包从哪里来由应用自己的条目决定：应用可以从 fork 或本地目录取它的 nshm 所依赖的 nshm，而这些 nshm 的版本要求依然有效。
+
+如果 nshm 的 Rust 代码用到另一个 nshm 的 crate（例如基于相机 nshm 的扫码 nshm），除了照常在 `Cargo.toml` 里依赖它，还要在旁边的 `nsh.json` 里列出它，来源和版本要求与 `Cargo.toml` 一致：
+
+```json
+{
+  "exports": {},
+  "dependencies": { "acme-camera": "^1" }
+}
+```
+
+这样，只安装扫码 nshm 的应用会同时链接两者，相机的 `#[native_module]` 和 `#[native_components]` 入口也会运行。在没有自己 crate 的应用里，只写 Cargo 依赖做不到这一点：相机的代码会编译进去，但它的原生组件没有注册，显示为空白。
+
+- **保留 `"exports"`，空对象也行。** `Cargo.toml` 旁的 `nsh.json` 只有写了 `"exports"` 或 `"platform"`，`nsh` 才把它当作 nshm 自己的配置。否则它会被当作应用的配置（例如 nshm 的演示应用），其中的 `"dependencies"` 会被忽略。
+- **列出的 Rust nshm 要在 crate 根有 `#[native_module]`。** 不向 TSX 导出内容时，函数体留空即可。
+- **发布 crate 时带上 `nsh.json`。** 如果 `Cargo.toml` 写了 `include`，把这个文件加进去。
 
 ### 构建脚本
 

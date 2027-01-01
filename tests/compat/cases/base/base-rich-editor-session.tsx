@@ -75,6 +75,40 @@ function App() {
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).sort().join(",")}]`).join("") ?? "";
     });
+    step("Beside CJK text", () => {
+      const md = schema.serialize(schema.parseMarkdown("**注意：**1~3天或5~7天"));
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).join(",") ?? ""}]`).join("") ?? "";
+    });
+    step("Unicode spaces", () => {
+      const md = schema.serialize(schema.parseMarkdown("**&#160;Plan&#12288;**"));
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return `${md === "\u00a0**Plan**\u3000\n"} ${runs?.[1]?.text} ${runs?.[1]?.marks?.[0]?.type}`;
+    });
+    step("Soft break", () => {
+      const lines = createRichEditor({ schema, content: "**Plan\nNext**", format: "markdown" });
+      lines.run(setTextSelection(6, 10));
+      lines.run(toggleMark("bold"));
+      const md = lines.getMarkdown();
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return `${md === "**Plan**\nNext\n"} ${runs?.[0]?.marks?.[0]?.type} ${runs?.[1]?.text === "\nNext"}`;
+    });
+    step("Blank line in a paragraph", () => {
+      const editor = createRichEditor({ schema });
+      editor.run(insertText("Plan\n\nNext"));
+      editor.run(selectAll());
+      editor.run(setMark("bold"));
+      const blocks = schema.parseMarkdown(editor.getMarkdown()).content;
+      const run = blocks?.[0].content?.[0];
+      return `${blocks?.length} ${run?.text === "Plan\n\nNext"} ${run?.marks?.[0]?.type}`;
+    });
+    step("Marked punctuation", () => {
+      const editor = createRichEditor({ schema, content: "点击“保存”继续" });
+      editor.run(setTextSelection(3, 7));
+      editor.run(setMark("bold"));
+      const runs = schema.parseMarkdown(editor.getMarkdown()).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.[0]?.type ?? ""}]`).join("") ?? "";
+    });
     step("Link label", () => {
       const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
       const attrs = label?.marks?.[0].attrs;
@@ -83,38 +117,45 @@ function App() {
     step("URL labels", () => {
       const url = "https://example.org/file_name";
       const md = schema.serialize(schema.parseMarkdown(`[${url}](/doc)![${url}](/map.png)`));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0]?.text === url} ${nodes?.[0]?.marks?.[0]?.attrs?.href} ${nodes?.[1]?.attrs?.alt === url} ${nodes?.[1]?.attrs?.src}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.text === url} ${nodes[0]?.marks?.[0]?.attrs?.href} ${nodes[1]?.attrs?.alt === url} ${nodes[1]?.attrs?.src}`;
     });
     step("Destinations", () => {
       const md = schema.serialize(schema.parseMarkdown(String.raw`[guide](docs\\#intro)![plan](<My Docs\\#1.png>)`));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.marks?.[0].attrs?.href} ${nodes[1]?.attrs?.src}`;
     });
     step("Destination tabs", () => {
       const md = schema.serialize(schema.parseMarkdown("[doc](<a\tb>)![map](<c\td.png>)"));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0].marks?.[0].attrs?.href === "a\tb"} ${nodes?.[1].attrs?.src === "c\td.png"}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.marks?.[0].attrs?.href === "a\tb"} ${nodes[1]?.attrs?.src === "c\td.png"}`;
     });
     step("Destination controls", () => {
       const md = schema.serialize(schema.parseMarkdown("[doc](<a\u000bb>)![map](c&#13;&#10;d.png)"));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0].marks?.[0].attrs?.href === "a\u000bb"} ${nodes?.[1].attrs?.src === "c\r\nd.png"}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.marks?.[0].attrs?.href === "a\u000bb"} ${nodes[1]?.attrs?.src === "c\r\nd.png"}`;
     });
     step("Title blank lines", () => {
       const md = schema.serialize(schema.parseMarkdown('[doc](/a "a&#10;&#10;b")![map](/b "c&#13;&#10;&#13;&#10;d")'));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0]?.marks?.[0]?.attrs?.title === "a\n\nb"} ${nodes?.[1]?.attrs?.title === "c\r\n\r\nd"}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.marks?.[0]?.attrs?.title === "a\n\nb"} ${nodes[1]?.attrs?.title === "c\r\n\r\nd"}`;
     });
     step("Label blank lines", () => {
       const md = schema.serialize(schema.parseMarkdown("[a&#10;&#10;b](/doc)![c&#13;&#10;&#13;&#10;d](/map.png)"));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0]?.marks?.[0]?.attrs?.href} ${nodes?.[0]?.text === "a\n\nb"} ${nodes?.[1]?.attrs?.src} ${nodes?.[1]?.attrs?.alt === "c\r\n\r\nd"}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.marks?.[0]?.attrs?.href} ${nodes[0]?.text === "a\n\nb"} ${nodes[1]?.attrs?.src} ${nodes[1]?.attrs?.alt === "c\r\n\r\nd"}`;
     });
     step("Literal entities", () => {
       const md = schema.serialize(schema.parseMarkdown('[doc](/&amp;copy;)![map](/&amp;#35;.png "&amp;amp;")'));
-      const nodes = schema.parseMarkdown(md).content?.[0].content;
-      return `${nodes?.[0].marks?.[0].attrs?.href} ${nodes?.[1].attrs?.src} ${nodes?.[1].attrs?.title}`;
+      const blocks = schema.parseMarkdown(md).content;
+      const nodes = [blocks?.[0].content?.[0], blocks?.[1]];
+      return `${nodes[0]?.marks?.[0].attrs?.href} ${nodes[1]?.attrs?.src} ${nodes[1]?.attrs?.title}`;
     });
     step("Paragraph indentation", () => {
       const text = [" # Title", "  - item", "    code", "\ttext"];
@@ -298,6 +339,23 @@ function App() {
     };
     step("Takeover", () => `${taken.run(insertText("b"))} ${seen} ${taken.getText()}`);
     taken.dispatchTransaction = null;
+
+    // A plugin's transaction hooks read their editor: the state from before the transaction.
+    step("Hooks", () => {
+      const read: string[] = [];
+      let asked: RichEditorSession | undefined;
+      const reader = new RichEditorPlugin("reader")
+        .filterTransaction(() => {
+          if (asked) read.push(`filter:${asked.getText()}`);
+          return true;
+        })
+        .appendTransaction(() => {
+          if (asked) read.push(`append:${asked.getText()}`);
+          return null;
+        });
+      asked = createRichEditor({ content: "a", plugins: [reader] });
+      return `${asked.run(insertText("b"))} ${read.join(" ")} ${asked.getText()}`;
+    });
 
     step("Empty", () => `${createRichEditor().isEmpty}`);
     // Page geometry and handle drags need a mounted view: without one they answer nothing and do nothing.

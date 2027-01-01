@@ -2,6 +2,7 @@
 //! `javac` + `d8` from the SDK. No Gradle.
 
 use std::{
+    cmp::Reverse,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -67,9 +68,15 @@ impl Sdk {
         })
     }
 
-    pub(crate) fn android_jar(&self) -> PathBuf {
-        self.root
-            .join(format!("platforms/android-{COMPILE_SDK}/android.jar"))
+    /// The `android.jar` the Java runtime compiles against: `COMPILE_SDK`
+    /// (`platforms/android-35` or `android-35.<minor>`) when installed, else
+    /// the lowest installed platform at or above `COMPILE_SDK` (such as
+    /// `platforms/android-36` or `platforms/android-36.1` on SDKs set up for
+    /// `nsh`'s default target SDK). Fails before compiling Rust when no
+    /// usable platform is installed instead of passing a missing classpath
+    /// entry to `javac`.
+    pub(crate) fn android_jar(&self) -> anyhow::Result<PathBuf> {
+        android_jar_in(&self.root.join("platforms"))
     }
 
     fn toolchain(&self) -> PathBuf {
@@ -82,6 +89,53 @@ impl Sdk {
             "linux-x86_64"
         };
         self.ndk.join("toolchains/llvm/prebuilt").join(host)
+    }
+}
+
+/// Resolves `android.jar` under `platforms` (`$ANDROID_HOME/platforms`) for
+/// [`COMPILE_SDK`] or the nearest newer installed platform.
+fn android_jar_in(platforms: &Path) -> anyhow::Result<PathBuf> {
+    let exact = platforms
+        .join(format!("android-{COMPILE_SDK}"))
+        .join("android.jar");
+    if exact.is_file() {
+        return Ok(exact);
+    }
+    let fallback = fs::read_dir(platforms)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (major, minor) = parse_platform_dir(name.to_str()?)?;
+            if major < COMPILE_SDK {
+                return None;
+            }
+            let jar = entry.path().join("android.jar");
+            jar.is_file()
+                .then_some(((major, minor.is_some(), Reverse(minor.unwrap_or(0))), jar))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, jar)| jar);
+    match fallback {
+        Some(jar) => Ok(jar),
+        None => bail!(
+            "{} missing (no Android SDK platform >= {COMPILE_SDK} found): \
+             install one with `sdkmanager \"platforms;android-{COMPILE_SDK}\"` \
+             (or `\"platforms;android-36\"`)",
+            exact.display()
+        ),
+    }
+}
+
+/// Parses `android-<major>` or `android-<major>.<minor>` directory names
+/// created by `sdkmanager` (ignoring preview names and `-extN` suffixes).
+fn parse_platform_dir(name: &str) -> Option<(u32, Option<u32>)> {
+    let rest = name.strip_prefix("android-")?;
+    match rest.split_once('.') {
+        None => Some((rest.parse().ok()?, None)),
+        Some((major, minor)) => Some((major.parse().ok()?, Some(minor.parse().ok()?))),
     }
 }
 
@@ -146,14 +200,24 @@ pub(crate) fn root() -> PathBuf {
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
 /// it packages and keeps the symbols itself).
+///
+/// `link_kits`: the distribution's release libraries, each from the one
+/// object of a fat LTO build, with its link kit in `link/<abi>`
+/// ([`cargo_lib_with_kit`]).
 pub(crate) fn build(
     release: bool,
     dev: bool,
     abis: &[String],
     dex_only: bool,
+    link_kits: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
+    ensure!(
+        !link_kits || (release && !dev && runtime.is_none()),
+        "only nsh's own release library has a link kit"
+    );
     let sdk = Sdk::find()?;
+    let android_jar = sdk.android_jar()?;
     let profile = if release { "release" } else { "debug" };
     let variant = if dev {
         format!("{profile}-dev")
@@ -167,9 +231,18 @@ pub(crate) fn build(
         None => root().join("target/android").join(variant),
     };
     if !dex_only {
+        let kits = out.join("link");
+        // `nsh package` would link an app from a kit of older sources.
+        if !link_kits && kits.exists() {
+            fs::remove_dir_all(&kits)?;
+        }
         for abi in abis {
             let triple = triple(abi)?;
-            let so = cargo_lib(&sdk, triple, abi, release, dev, runtime)?;
+            let kit = link_kits.then(|| kits.join(abi));
+            let so = match &kit {
+                Some(kit) => cargo_lib_with_kit(&sdk, triple, abi, kit)?,
+                None => cargo_lib(&sdk, triple, abi, release, dev, runtime)?,
+            };
             check_elf(&sdk, &so)?;
             check_exports(&sdk, &so, runtime.is_some())?;
             let dest = out.join("lib").join(abi);
@@ -204,7 +277,7 @@ pub(crate) fn build(
     collect_dirs(&java_dir, &mut inputs)?;
     if !up_to_date(&out.join("classes.dex"), &inputs) || !out.join("classes.jar").exists() {
         let step = term::Step::start("compiling the Java runtime");
-        java(&sdk, &out, &sources)?;
+        java(&sdk, &android_jar, &out, &sources)?;
         step.done("compiled the Java runtime");
     }
     term::note(out.strip_prefix(root()).unwrap_or(&out).display());
@@ -508,6 +581,47 @@ fn cargo_lib(
         .join("libnsh.so"))
 }
 
+/// The release `libnsh.so` for `triple`, linked from the one object of a fat
+/// LTO build, and its link kit written to `kit` (#1644): the objects and
+/// static libraries of that link, with `link.rsp`. `nsh package` links it
+/// again with only the parts an app uses, in a second and with no NDK.
+///
+/// Only the `cdylib` is built: Cargo does no LTO for a library that is an
+/// `rlib` as well, as `nsh-platform-android` is in a plain build.
+fn cargo_lib_with_kit(sdk: &Sdk, triple: &str, abi: &str, kit: &Path) -> anyhow::Result<PathBuf> {
+    let built = crate::cargo::target_dir()?.join(triple).join("release");
+    let library = built.join("libnsh.so");
+    let link_args = built.join("libnsh.link-args.txt");
+    // Only rustc prints the link's arguments, and Cargo runs it again for new
+    // arguments, not for a library or a file that is gone: these are new each
+    // time, so the library, its objects and the file are of one build.
+    let build = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    if link_args.exists() {
+        fs::remove_file(&link_args)?;
+    }
+    let mut cmd = ndk_cargo(sdk, triple, "rustc");
+    // `--config` wins over the release workflow's `CARGO_PROFILE_RELEASE_*`.
+    cmd.args(["--release", "-p", "nsh-platform-android", "--lib"])
+        .args(["--crate-type", "cdylib", "--target", triple])
+        .args(["--features", "link-gates"])
+        .args(["--config", "profile.release.lto=\"fat\""])
+        .args(["--config", "profile.release.codegen-units=1"])
+        .args(["--", "-C", "save-temps", "--print"])
+        .arg(format!("link-args={}", link_args.display()))
+        .args(["--cfg", &format!("nsh_link_kit=\"{}\"", build.as_nanos())]);
+    term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
+    let step = term::Step::start(format!("making the link kit for {abi}"));
+    term::run(
+        Command::new("node")
+            .arg(root().join("crates/nsh-platform-android/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(sdk.toolchain().join("bin/llvm-ar"))
+            .arg(kit),
+    )?;
+    step.done(format!("made the link kit for {abi}"));
+    Ok(library)
+}
+
 /// Whether `file` exists and is newer than each of `sources`.
 fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -520,7 +634,7 @@ fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
 }
 
 /// Compiles the Java runtime (`sources`) to `out/classes.dex`.
-fn java(sdk: &Sdk, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
+fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
     let classes = out.join("classes");
     if classes.exists() {
         fs::remove_dir_all(&classes)?;
@@ -537,7 +651,7 @@ fn java(sdk: &Sdk, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
                 "UTF-8",
                 "-classpath",
             ])
-            .arg(sdk.android_jar())
+            .arg(android_jar)
             .arg("-d")
             .arg(&classes)
             .args(sources),
@@ -560,7 +674,7 @@ fn java(sdk: &Sdk, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
             .join(if cfg!(windows) { "d8.bat" } else { "d8" }),
     );
     d8.args(["--min-api", &MIN_SDK.to_string(), "--lib"])
-        .arg(sdk.android_jar())
+        .arg(android_jar)
         .arg("--output")
         .arg(out)
         .arg(&jar);
@@ -667,7 +781,7 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, &abis, false, runtime.as_ref())?;
+        let built = build(true, dev, &abis, false, false, runtime.as_ref())?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(
@@ -730,11 +844,17 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     <!-- The default network's callback (`network()`). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>{}
 </manifest>
@@ -808,17 +928,116 @@ mod tests {
     use std::{fs, io::Read as _};
 
     use super::{
-        AAR_BASELINE_PROFILE, AAR_KEEP_RULES, LINK_ARGS, check_load_alignment,
+        AAR_BASELINE_PROFILE, AAR_KEEP_RULES, LINK_ARGS, android_jar_in, check_load_alignment,
         check_packed_relocations, make_aar, missing_exports,
     };
 
-    /// A runtime crate's library is linked as the official one.
+    fn make_platforms(name: &str, dirs: &[(&str, bool)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("nsh-xtask-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let platforms = root.join("platforms");
+        fs::create_dir_all(&platforms).unwrap();
+        for &(dir, with_jar) in dirs {
+            let p = platforms.join(dir);
+            fs::create_dir_all(&p).unwrap();
+            if with_jar {
+                fs::write(p.join("android.jar"), b"").unwrap();
+            }
+        }
+        platforms
+    }
+
+    #[test]
+    fn android_jar_prefers_compile_sdk_and_falls_back_to_nearest_newer_platform() {
+        let platforms = make_platforms(
+            "exact",
+            &[
+                ("android-34", true),
+                ("android-35", true),
+                ("android-35.1", true),
+                ("android-36.1", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-35/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "compile-minor",
+            &[
+                ("android-35.0", true),
+                ("android-35.2", true),
+                ("android-36", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-35.2/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "newer-minor",
+            &[
+                ("android-34", true),
+                ("android-35-ext15", true),
+                ("android-Baklava", true),
+                ("android-36", false),
+                ("android-36.1", true),
+                ("android-37.0", true),
+                ("android-37.10", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-36.1/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "newer-exact-over-minor",
+            &[
+                ("android-36", true),
+                ("android-36.1", true),
+                ("android-37.0", true),
+            ],
+        );
+        assert_eq!(
+            android_jar_in(&platforms).unwrap(),
+            platforms.join("android-36/android.jar")
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+
+        let platforms = make_platforms(
+            "too-old",
+            &[
+                ("android-34", true),
+                ("android-35-ext15", true),
+                ("android-36", false),
+            ],
+        );
+        let error = android_jar_in(&platforms).unwrap_err().to_string();
+        assert!(
+            error.contains("android-35")
+                && error.contains("android.jar")
+                && error.contains("platforms;android-35"),
+            "{error}"
+        );
+        fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
+    }
+
+    /// A runtime crate's library is linked as the official one. The gates of
+    /// the link kit are not among its arguments: only nsh's own release library
+    /// has a kit (`build`), and without `link-gates` nothing refers to a gate.
     #[test]
     fn runtime_crates_link_as_the_platform_crate() {
         let build_rs =
             fs::read_to_string(super::root().join("crates/nsh-platform-android/build.rs")).unwrap();
         let official: Vec<&str> = build_rs
             .lines()
+            .filter(|line| !line.contains("--defsym="))
             .filter_map(|line| {
                 line.trim()
                     .strip_prefix("println!(\"cargo:rustc-link-arg-cdylib=")

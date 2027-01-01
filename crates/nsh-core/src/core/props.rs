@@ -171,16 +171,37 @@ impl<M: TextEngine> Core<M> {
 
     /// `icon` as the app may load it; one it may not is dropped.
     fn check_menu_icon(&mut self, icon: &mut Option<crate::ImageSource>) {
+        self.check_icon("the menu icon", icon);
+    }
+
+    /// `icon`, which messages call `what`, as the app may load it; one it
+    /// may not is dropped.
+    fn check_icon(&mut self, what: &str, icon: &mut Option<crate::ImageSource>) {
         let Some(source) = icon else { return };
         match self.media_source(&source.uri) {
             Some(Some(url)) => source.uri = url,
             Some(None) => {}
             None => {
-                let message =
-                    media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
+                let message = media_not_granted(what, &source.uri, self.base_url.as_deref());
                 *icon = None;
                 self.deny(message);
             }
+        }
+    }
+
+    /// `notification`'s icon as the platform loads it: what the check
+    /// granted, the file for the screen's density. One the app may not load
+    /// is dropped, and the notification shows without it.
+    pub(super) fn resolve_notification_icon(
+        &mut self,
+        notification: &mut crate::notifications::Notification,
+    ) {
+        if !self.access.is_unrestricted() {
+            self.check_icon("the notification's icon", &mut notification.icon);
+        }
+        let ratio = self.pixel_ratio();
+        if let Some(icon) = &mut notification.icon {
+            *icon = icon.resolved(ratio);
         }
     }
 
@@ -223,6 +244,18 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether node `key` is a web view and `url` a `javascript:` address,
+    /// which is then reported as refused.
+    fn is_script_page(&mut self, key: Key, url: &str) -> bool {
+        let node = &self.nodes[key as usize];
+        let (id, kind) = (node.id, node.kind);
+        let script = kind == Kind::WebView && crate::access::is_script_address(url);
+        if script {
+            self.report_access_denied(id, SCRIPT_ADDRESS.into());
+        }
+        script
+    }
+
     /// `prop` with what the app may not reach removed: a refused image,
     /// video or web view source shows nothing and fails (`onError` with
     /// `code` `ERR_ACCESS_DENIED`).
@@ -240,6 +273,16 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            // Whatever the app may reach: such an address is no page, and an
+            // app without capabilities is not checked below.
+            Prop::Native(NativeProp::Src(Some(url))) if self.is_script_page(key, &url) => {
+                Prop::Native(NativeProp::Src(None))
+            }
+            Prop::Native(NativeProp::Source(crate::WebSource::Uri(url)))
+                if self.is_script_page(key, &url) =>
+            {
+                Prop::Native(NativeProp::Source(crate::WebSource::None))
+            }
             prop => prop,
         };
         if self.access.is_unrestricted() {
@@ -249,11 +292,13 @@ impl<M: TextEngine> Core<M> {
         let (id, kind) = (node.id, node.kind);
         // With `webview.runtimeOrigin`, a URL `webview.hosts` does not
         // grant waits for the web view's `allowOrigin`, which may come
-        // after it in this render: it is checked when the props go out.
+        // after it in this render: it is checked when the props go out. So
+        // does one of an app's own scheme, for the web view's `url_scheme`.
         if kind == Kind::WebView
-            && self.access.allows_runtime_origin()
             && let Some(url) = web_url(&prop)
             && !url.is_empty()
+            && (self.access.allows_runtime_origin()
+                || (self.access.allows_webviews() && self.serves_url_schemes() && app_scheme(url)))
             && !self.access.allows_webview_with(url, self.web_origin(key))
         {
             self.web_unchecked.insert((key, id));
@@ -283,13 +328,18 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(Some(source))
                 }
                 None => {
-                    refuse_media(self, "the image", &source.uri);
+                    let what = if kind == Kind::Video {
+                        "the video"
+                    } else {
+                        "the image"
+                    };
+                    refuse_media(self, what, &source.uri);
                     Prop::Source(None)
                 }
             },
-            Prop::SelectionMenu(mut items) => {
+            Prop::ContextMenu(Some(mut items)) => {
                 self.check_item_icons(&mut items);
-                Prop::SelectionMenu(items)
+                Prop::ContextMenu(Some(items))
             }
             Prop::Image(ImageProp::Placeholder(Some(mut source))) => {
                 match self.media_source(&source.uri) {
@@ -418,15 +468,67 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether the web view `key` serves the scheme of `url`
+    /// (`WebView::url_scheme`): the app may open its pages without a
+    /// `webview.hosts` entry.
+    pub(super) fn serves_web_url(&self, key: Key, url: &str) -> bool {
+        match self.nodes[key as usize].rare().control.as_deref() {
+            Some(NativeProps::WebView(p)) => {
+                self.serves_url_schemes() && serves(&self.access, &p.url_schemes, url)
+            }
+            _ => false,
+        }
+    }
+
+    /// Why web view `id` may not download from `url`, which reaches a host:
+    /// what a page there would be refused for (`None`: it may).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+    pub(super) fn refuses_download(&self, id: NodeId, url: &str) -> Option<String> {
+        let key = self.key(id).ok();
+        let props = key.and_then(
+            |key| match self.nodes[key as usize].rare().control.as_deref() {
+                Some(NativeProps::WebView(p)) => Some(p),
+                _ => None,
+            },
+        );
+        // It only narrows, also for an app that declares no capabilities.
+        if let Some(hosts) = props.and_then(|p| p.allow_navigation.as_ref())
+            && !hosts.allows(url)
+        {
+            return Some(format!(
+                "the download {url} is not granted: the web view's `allowNavigation` does not \
+                 name its host"
+            ));
+        }
+        let granted = self.access.is_unrestricted()
+            || self
+                .access
+                .allows_webview_with(url, props.and_then(|p| p.allow_origin.as_ref()))
+            || key.is_some_and(|key| self.serves_web_url(key, url));
+        (!granted).then(|| super::not_granted("the download", url, "webview.hosts"))
+    }
+
+    /// Whether the platform's web views serve URL schemes: Android's and
+    /// the browser's do not, so a page of one is refused here rather than
+    /// handed to an engine that cannot load it.
+    fn serves_url_schemes(&self) -> bool {
+        !matches!(
+            self.components.environment.os,
+            crate::platform::Os::Android | crate::platform::Os::Web
+        )
+    }
+
     /// Checks the URLs of web view `key` that waited for its `allowOrigin`
-    /// ([`Self::web_unchecked`]) as its props go out: what neither
-    /// `webview.hosts` nor its origin grants is refused as a prop would be
-    /// (`onError` with `ERR_ACCESS_DENIED`, and nothing loaded).
+    /// and URL schemes ([`Self::web_unchecked`]) as its props go out: what
+    /// none of `webview.hosts`, its origin and its schemes grants is
+    /// refused as a prop would be (`onError` with `ERR_ACCESS_DENIED`, and
+    /// nothing loaded).
     pub(super) fn settle_web_urls(&mut self, key: Key) {
         let id = self.nodes[key as usize].id;
         if !self.web_unchecked.remove(&(key, id)) {
             return;
         }
+        let served = self.serves_url_schemes();
         let access = &self.access;
         let Some(NativeProps::WebView(p)) = self.nodes[key as usize]
             .rare
@@ -436,8 +538,12 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let origin = p.allow_origin.clone();
-        let refuses =
-            |url: &str| !url.is_empty() && !access.allows_webview_with(url, origin.as_ref());
+        let schemes = p.url_schemes.clone();
+        let refuses = |url: &str| {
+            !url.is_empty()
+                && !access.allows_webview_with(url, origin.as_ref())
+                && !(served && serves(access, &schemes, url))
+        };
         let mut messages = Vec::new();
         // `src`, also while `html` shows instead: clearing `html` loads it.
         let src = p.src.take_if(|url| refuses(url));
@@ -1088,8 +1194,10 @@ impl<M: TextEngine> Core<M> {
 
     /// A shader's `source`, program, `uniforms` or `paused`, or an effect's
     /// or transition's props: the layer is made again, and sent when it
-    /// changed; a transition whose `value` changed starts.
+    /// changed; a transition whose `value` changed starts with the commit
+    /// ([`Self::start_transitions`]).
     pub(super) fn set_shader_prop(&mut self, key: Key, prop: Prop) {
+        use crate::shader::ShaderRole as R;
         let id = self.nodes[key as usize].id;
         let Some(state) = self.nodes[key as usize]
             .rare
@@ -1129,7 +1237,15 @@ impl<M: TextEngine> Core<M> {
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
             Prop::ShaderFrameRate(hz) => state.frame_rate = hz,
-            Prop::TransitionValue(value) => state.value = value,
+            Prop::TransitionValue(value) => {
+                // It starts with the commit: the props after it in this
+                // batch say how long it runs, and through what.
+                if matches!(state.role, R::Transition | R::ScreenTransition) && state.value != value
+                {
+                    self.transition_values.push(id);
+                }
+                state.value = value;
+            }
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
             _ => return,
@@ -1139,7 +1255,6 @@ impl<M: TextEngine> Core<M> {
             .as_deref_mut()
             .and_then(|r| r.shader.as_mut())
             .expect("shader node");
-        use crate::shader::ShaderRole as R;
         let transition = matches!(state.role, R::Transition | R::ScreenTransition);
         // A transition without a shader of its own runs its fallback.
         let program = state.shader.clone().or_else(|| {
@@ -1183,45 +1298,6 @@ impl<M: TextEngine> Core<M> {
             }
             Arc::new(layer)
         });
-        if transition && state.value != state.shown {
-            let before = std::mem::replace(&mut state.shown, state.value.clone());
-            let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
-            let now = crate::time::Instant::now();
-            let running = state
-                .run
-                .take()
-                .filter(|(_, since, d)| now.saturating_duration_since(*since) < *d);
-            if let (Some(before), true, true) = (before, layer.is_some(), ms > 0.0) {
-                let duration =
-                    std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
-                match running {
-                    // Back to the value the run left: it turns around from
-                    // where it is, over the time it has run so far.
-                    Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
-                        let elapsed = now.saturating_duration_since(since);
-                        state.run = Some((before, now - (d - elapsed), d));
-                        self.transition_starts.push(MountItem::ShaderTransition {
-                            id,
-                            duration,
-                            reverse: true,
-                        });
-                    }
-                    _ => {
-                        state.run = Some((before, now, duration));
-                        self.transition_starts.push(MountItem::ShaderTransition {
-                            id,
-                            duration,
-                            reverse: false,
-                        });
-                    }
-                }
-            }
-        }
-        let state = self.nodes[key as usize]
-            .rare
-            .as_deref_mut()
-            .and_then(|r| r.shader.as_mut())
-            .expect("shader node");
         if layer.as_ref().is_some_and(|l| {
             !l.shader.inputs().is_empty() || matches!(l.role, R::Screen | R::ScreenTransition)
         }) {
@@ -1250,6 +1326,75 @@ impl<M: TextEngine> Core<M> {
         );
     }
 
+    /// Starts the transitions whose `value` changed since the last commit,
+    /// before what changed with it: the platform pictures what showed until
+    /// then. Every prop of the commit is set by now, whatever their order.
+    pub(super) fn start_transitions(&mut self) {
+        // One clock for all of them, read only once something runs.
+        let mut clock = None;
+        let mut now = || *clock.get_or_insert_with(crate::time::Instant::now);
+        let after = self.mount.len();
+        let mut ids = std::mem::take(&mut self.transition_values);
+        for id in ids.drain(..) {
+            // It may be gone.
+            let Ok(key) = self.key(id) else {
+                continue;
+            };
+            let Some(state) = self.nodes[key as usize]
+                .rare
+                .as_deref_mut()
+                .and_then(|r| r.shader.as_mut())
+            else {
+                continue;
+            };
+            // Set back in the same batch, or noted twice.
+            if state.value == state.shown {
+                continue;
+            }
+            let before = std::mem::replace(&mut state.shown, state.value.clone());
+            let running = state
+                .run
+                .take()
+                .filter(|(_, since, d)| now().saturating_duration_since(*since) < *d);
+            let ms = state.duration.unwrap_or(DEFAULT_TRANSITION_MS).max(0.0);
+            if self.class_env.reduce_motion || state.layer.is_none() || ms <= 0.0 {
+                continue;
+            }
+            let Some(before) = before else {
+                continue;
+            };
+            let now = now();
+            let duration =
+                std::time::Duration::from_micros((f64::from(ms) * 1000.0).round() as u64);
+            let reverse = match running {
+                // Back to the value the run left: it turns around from
+                // where it is, over the time it has run so far.
+                Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
+                    let elapsed = now.saturating_duration_since(since);
+                    // A clock may not reach back past the computer's
+                    // start (Windows): a longer run starts over.
+                    let since = now.checked_sub(d - elapsed).unwrap_or(now);
+                    state.run = Some((before, since, d));
+                    true
+                }
+                _ => {
+                    state.run = Some((before, now, duration));
+                    false
+                }
+            };
+            self.mount.push(MountItem::ShaderTransition {
+                id,
+                duration,
+                reverse,
+            });
+        }
+        self.transition_values = ids;
+        let starts = self.mount.len() - after;
+        if starts > 0 && after > 0 {
+            self.mount.rotate_right(starts);
+        }
+    }
+
     pub(super) fn set_prop(&mut self, id: NodeId, prop: Prop) -> Result<(), ApplyError> {
         let key = self.key(id)?;
         // Rust components: `component` makes a view a host, its props
@@ -1265,12 +1410,13 @@ impl<M: TextEngine> Core<M> {
                 if source.is_none() {
                     log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
                 }
-                self.set_gpu_source(key, source);
+                let missing = source.is_none().then_some(name);
+                self.set_gpu_source(key, source, missing);
                 return Ok(());
             }
             Prop::GpuRenderer(source) => {
                 if self.nodes[key as usize].kind == Kind::GpuView {
-                    self.set_gpu_source(key, source);
+                    self.set_gpu_source(key, source, None);
                 } else {
                     log::warn!("a GPU renderer on node {id}, which is no GPU view");
                 }
@@ -1366,6 +1512,16 @@ impl<M: TextEngine> Core<M> {
             prop => prop,
         };
         let prop = self.check_prop(key, prop);
+        // After the check: a refused source never reaches a file.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prop = if self.nodes[key as usize].kind == Kind::Video {
+            match self.video_source(key, prop) {
+                Some(prop) => prop,
+                None => return Ok(()),
+            }
+        } else {
+            prop
+        };
         if let Prop::ShaderSource(_)
         | Prop::Shader(_)
         | Prop::Uniforms(_)
@@ -1479,6 +1635,14 @@ impl<M: TextEngine> Core<M> {
                     self.columns.clear();
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
+                    if rtl {
+                        // Whether it is read from the right.
+                        flags |= dirty::VIEW_PROPS;
+                        if style::TELLS_DIRECTION {
+                            // Whether a list's cells go from the left.
+                            flags |= dirty::DIRECTION;
+                        }
+                    }
                     if let Some(list) = node.list.as_mut() {
                         list.set_mirrored(horizontal && rtl);
                         list.set_horizontal(horizontal);
@@ -1524,7 +1688,17 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::Deceleration(r) => b.deceleration = r,
                         ScrollProp::Bounces(on) => b.bounces = on,
                         ScrollProp::ScrollsToTop(on) => b.scrolls_to_top = on,
-                        ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
+                        ScrollProp::SmoothWheel(on) => {
+                            b.smooth_wheel = on == Some(true);
+                            if on.is_some() {
+                                node.prop_bits |= prop_bit::OWN_SMOOTH_WHEEL;
+                            } else {
+                                // The window's again.
+                                node.prop_bits &= !prop_bit::OWN_SMOOTH_WHEEL;
+                                self.smooth_stale |= self.smooth_windows;
+                            }
+                        }
+                        ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
                         ScrollProp::ContentInset(i) => b.content_inset = i,
                         ScrollProp::ScrollbarInset(i) => {
@@ -1587,8 +1761,11 @@ impl<M: TextEngine> Core<M> {
                         }
                     }
                     // Its content extent is measured another way
-                    // (`scroll_extent`): laid out again to report it.
-                    if centers_content(&scroll.behavior) != centered
+                    // (`scroll_extent`): laid out again to report it. Right
+                    // to left, short content of a view that can zoom lies
+                    // elsewhere (`Core::frame_geometry`).
+                    let moved = scroll.behavior.zooms() != zoomed && scroll.horizontal && node.rtl;
+                    if (centers_content(&scroll.behavior) != centered || moved)
                         && let Some(layout) = node.layout
                     {
                         self.layout.mark_dirty(layout);
@@ -1662,9 +1839,14 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Prop::Columns(columns) => {
+                let rtl = node.rtl;
                 if let Some(list) = node.list.as_mut()
                     && list.set_columns(columns)
                 {
+                    if rtl && style::TELLS_DIRECTION {
+                        // Whether its cells go from the left.
+                        flags |= dirty::DIRECTION;
+                    }
                     // Its cells are laid out again at the new width, even
                     // when nothing else in the turn lays anything out.
                     self.needs_layout = true;
@@ -1776,8 +1958,8 @@ impl<M: TextEngine> Core<M> {
                 flags |= dirty::PAN;
             }
             Prop::PanEnabled(enabled) => {
-                if node.pan_enabled != enabled {
-                    node.pan_enabled = enabled;
+                if (node.prop_bits & prop_bit::PAN_DISABLED == 0) != enabled {
+                    node.prop_bits ^= prop_bit::PAN_DISABLED;
                     flags |= dirty::PAN | dirty::EVENTS;
                 }
             }
@@ -1800,6 +1982,28 @@ impl<M: TextEngine> Core<M> {
                 if props.context_menu_trigger != value {
                     props.context_menu_trigger = value;
                     flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::CanvasFontSize(base) => {
+                if node.kind == Kind::Canvas {
+                    let next = (base.0.is_finite() && base.0 > 0.0).then_some(base);
+                    let was = node.rare().canvas_font_size;
+                    if was != next {
+                        node.set_rare(next, |r| &mut r.canvas_font_size);
+                        if next.is_some() && was.is_none() {
+                            self.font_sized_readers += 1;
+                        } else if next.is_none() && was.is_some() {
+                            self.font_sized_readers -= 1;
+                        }
+                        if next.is_some() {
+                            self.font_sized_pending.push(key);
+                        }
+                        if let Some(drawing) = self.nodes[key as usize].rare().drawing.clone()
+                            && self.sync_canvas_natural_size(key, &drawing)
+                        {
+                            flags |= dirty::CANVAS;
+                        }
+                    }
                 }
             }
             Prop::PinchValue(value) => {
@@ -2105,8 +2309,8 @@ impl<M: TextEngine> Core<M> {
             Prop::CopyText(value) => {
                 if node.rare().copy_text != value {
                     node.set_rare(value, |r| &mut r.copy_text);
-                    // Its block's text holds it; a render's content's is
-                    // its placeholder's (`Core::attachment_copy_text`).
+                    // Its block's text holds it, also of a view shown in an
+                    // attachment (`Core::attachment_copy_text`).
                     copy_text_changed = true;
                 }
             }
@@ -2160,12 +2364,11 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::SelectionMenu(items) => {
-                let items: std::sync::Arc<[crate::desktop::MenuItem]> =
-                    crate::desktop::MenuItem::selection_menu(&items).into();
+            Prop::ContextMenu(menu) => {
+                let menu = menu.map(|items| crate::desktop::MenuItem::context_menu(&items).into());
                 let props = node.props.get_or_insert_default();
-                if props.selection_menu != items {
-                    props.selection_menu = items;
+                if props.context_menu != menu {
+                    props.context_menu = menu;
                     flags |= dirty::VIEW_PROPS;
                 }
             }
@@ -2174,6 +2377,7 @@ impl<M: TextEngine> Core<M> {
                 if props.selection_document != document {
                     props.selection_document = document;
                     flags |= dirty::VIEW_PROPS;
+                    self.selected_texts_changed(key);
                 }
             }
             Prop::DocumentLine(line) => {
@@ -2188,6 +2392,7 @@ impl<M: TextEngine> Core<M> {
                 if props.continues_text != value {
                     props.continues_text = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.selected_texts_changed(key);
                 }
             }
             Prop::Accessibility(prop) => {
@@ -2717,6 +2922,10 @@ impl<M: TextEngine> Core<M> {
                     }
                     Prop::AutoCorrect(on) => {
                         c.auto_correct = on;
+                        false
+                    }
+                    Prop::SpellCheck(on) => {
+                        c.spell_check = on;
                         false
                     }
                     Prop::MaxLength(len) => {

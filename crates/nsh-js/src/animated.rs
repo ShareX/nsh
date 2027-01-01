@@ -394,34 +394,89 @@ fn get(cx: *mut JsContext, obj: JsValue, key: &CStr) -> JsValue {
     }
 }
 
+/// Option `key` of `config`: `undefined` when it has none, `Err` when reading
+/// it threw.
+fn option(cx: *mut JsContext, config: JsValue, key: &CStr) -> js::R<V> {
+    V::checked(cx, get(cx, config, key))
+}
+
+/// Options `keys` of `config`, in order, each owned and `undefined` when
+/// there is none; `None` when reading one threw (the rest is not read).
+fn options<const N: usize>(
+    cx: *mut JsContext,
+    config: JsValue,
+    keys: [&CStr; N],
+) -> Option<[JsValue; N]> {
+    let mut values = [UNDEFINED; N];
+    for (i, key) in keys.into_iter().enumerate() {
+        values[i] = get(cx, config, key);
+        // SAFETY: an inline tag check.
+        if unsafe { qjs::JS_IsException(values[i]) } {
+            free_all(cx, values);
+            return None;
+        }
+    }
+    Some(values)
+}
+
+/// `v` (owned), or `default` when it is `undefined`.
+fn or(v: JsValue, default: impl FnOnce() -> JsValue) -> JsValue {
+    if js::is_undefined(v) { default() } else { v }
+}
+
+/// Frees owned `values`.
+fn free_all(cx: *mut JsContext, values: impl IntoIterator<Item = JsValue>) {
+    for v in values {
+        free(cx, v);
+    }
+}
+
 /// A new node object (`value`: a `AnimatedValue`) reading `inputs` (taken).
-fn new_node(cx: *mut JsContext, value: bool, inputs: Vec<JsValue>) -> (JsValue, u32) {
+fn new_node(
+    cx: *mut JsContext,
+    value: bool,
+    inputs: Vec<JsValue>,
+    derived: Option<u64>,
+) -> Result<(JsValue, u32), JsValue> {
     let c = classes(cx);
     let a = animations(cx);
     let id = a.next_node.get();
-    a.next_node.set(id + 2);
     let proto = a.protos.get()[if value { 1 } else { 0 }];
-    let data = Box::into_raw(Box::new(NodeData {
-        id,
-        inputs,
-        derived: None,
-        settable: value,
-        rust_node: None,
-    }));
-    // SAFETY: an object of the node class owning its data; `__av` is what
-    // the prop decoder reads.
+    // SAFETY: the node owns its inputs only after its opaque data is
+    // attached. Until then its finalizer has nothing to release.
     unsafe {
         let obj = qjs::JS_NewObjectProtoClass(cx, proto, c.node);
         if qjs::JS_IsException(obj) {
-            // Out of memory: no object owns the inputs, so they go now.
-            for v in Box::from_raw(data).inputs {
+            for v in inputs {
                 qjs::JS_FreeValue(cx, v);
             }
-            return (obj, id);
+            return Err(obj);
         }
+        // Define own `__av` before advancing `next_node` or attaching opaque data.
+        if qjs::JS_DefinePropertyValueStr(
+            cx,
+            obj,
+            c"__av".as_ptr(),
+            int(id),
+            (qjs::JS_PROP_C_W_E | qjs::JS_PROP_THROW) as c_int,
+        ) < 0
+        {
+            qjs::JS_FreeValue(cx, obj);
+            for v in inputs {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return Err(qjs::JS_EXCEPTION);
+        }
+        a.next_node.set(id + 2);
+        let data = Box::into_raw(Box::new(NodeData {
+            id,
+            inputs,
+            derived,
+            settable: value,
+            rust_node: None,
+        }));
         qjs::JS_SetOpaque(obj, data as *mut c_void);
-        qjs::JS_SetPropertyStr(cx, obj, c"__av".as_ptr(), int(id));
-        (obj, id)
+        Ok((obj, id))
     }
 }
 
@@ -503,10 +558,10 @@ fn derived(cx: *mut JsContext, inputs: Vec<JsValue>, sub: i32, args: Vec<JsValue
         }
         return dup(cx, obj);
     }
-    let (node, id) = new_node(cx, false, inputs);
-    let c = classes(cx);
-    // SAFETY: the node object's own data.
-    unsafe { (*(qjs::JS_GetOpaque(node, c.node) as *mut NodeData)).derived = Some(hash) };
+    let (node, id) = match new_node(cx, false, inputs, Some(hash)) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
     a.derived
         .borrow_mut()
         .entry(hash)
@@ -602,33 +657,25 @@ unsafe extern "C" fn node_interpolate(
         Err(e) => return e,
     };
     let config = arg(argc, argv, 0);
-    let both = get(cx, config, c"extrapolate");
-    let both = if unsafe { qjs::JS_IsUndefined(both) } {
-        string(cx, "clamp")
-    } else {
-        both
+    let keys = [
+        c"extrapolate",
+        c"easing",
+        c"inputRange",
+        c"outputRange",
+        c"extrapolateLeft",
+        c"extrapolateRight",
+    ];
+    let Some([both, easing, from, to, left, right]) = options(cx, config, keys) else {
+        return qjs::JS_EXCEPTION;
     };
-    let side = |key: &CStr| {
-        let v = get(cx, config, key);
-        if unsafe { qjs::JS_IsUndefined(v) } {
-            dup(cx, both)
-        } else {
-            v
-        }
-    };
-    let easing = get(cx, config, c"easing");
-    let easing = if unsafe { qjs::JS_IsUndefined(easing) } {
-        string(cx, "linear")
-    } else {
-        easing
-    };
+    let both = or(both, || string(cx, "clamp"));
     let args = vec![
         int(input),
-        get(cx, config, c"inputRange"),
-        get(cx, config, c"outputRange"),
-        side(c"extrapolateLeft"),
-        side(c"extrapolateRight"),
-        easing,
+        from,
+        to,
+        or(left, || dup(cx, both)),
+        or(right, || dup(cx, both)),
+        or(easing, || string(cx, "linear")),
     ];
     free(cx, both);
     derived(cx, vec![dup(cx, this)], ANIMATION_INTERPOLATE, args)
@@ -645,14 +692,17 @@ unsafe extern "C" fn node_diff_clamp(
         Err(e) => return e,
     };
     let (min, max) = (arg(argc, argv, 0), arg(argc, argv, 1));
+    // `{ snap }`: settles at the nearer bound when its scroll view rests
+    // (undefined without options).
+    let Some([snap]) = options(cx, arg(argc, argv, 2), [c"snap"]) else {
+        return qjs::JS_EXCEPTION;
+    };
     let args = vec![
         int(input),
         // Each bound a number or a node, read at each evaluation.
         dup(cx, min),
         dup(cx, max),
-        // `{ snap }`: settles at the nearer bound when its scroll view
-        // rests (undefined without options).
-        get(cx, arg(argc, argv, 2), c"snap"),
+        snap,
     ];
     let mut inputs = vec![dup(cx, this)];
     inputs.extend(
@@ -709,10 +759,13 @@ unsafe extern "C" fn animated_value(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut v = 0f64;
-    // SAFETY: converting a live value.
-    unsafe { qjs::JS_ToFloat64(cx, &mut v, arg(argc, argv, 0)) };
-    let (node, id) = new_node(cx, true, Vec::new());
+    let Ok(v) = js::to_number(cx, arg(argc, argv, 0)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let (node, id) = match new_node(cx, true, Vec::new(), None) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
     match send(
         cx,
         AnimationOp::CreateValue {
@@ -731,7 +784,7 @@ unsafe extern "C" fn animated_value(
 /// A new `AnimatedValue` at `value` (owned), for the runtime's own motion
 /// (a dialog's popup sliding in).
 pub(crate) fn new_value(cx: *mut JsContext, value: f64) -> Result<JsValue, JsValue> {
-    let (node, id) = new_node(cx, true, Vec::new());
+    let (node, id) = new_node(cx, true, Vec::new(), None)?;
     match send(
         cx,
         AnimationOp::CreateValue {
@@ -773,7 +826,7 @@ unsafe extern "C" fn animated_node(
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    new_node(cx, false, Vec::new()).0
+    new_node(cx, false, Vec::new(), None).map_or_else(|e| e, |(node, _)| node)
 }
 
 unsafe extern "C" fn value_set(
@@ -908,6 +961,10 @@ fn next_animation(cx: *mut JsContext) -> u32 {
 
 /// Starts driver `config` (`{ type, to, ... }`, taken) on value `this`.
 fn start(cx: *mut JsContext, this: JsValue, config: JsValue) -> JsValue {
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(config) } {
+        return config;
+    }
     let node = match this_node(cx, this) {
         Ok(id) => id,
         Err(e) => {
@@ -946,12 +1003,16 @@ fn start(cx: *mut JsContext, this: JsValue, config: JsValue) -> JsValue {
     p
 }
 
-/// `{ type, to?, ...options }` (a copy of `options`).
+/// `{ type, to?, ...options }` (a copy of `options`), or the exception
+/// copying them threw.
 fn driver_config(cx: *mut JsContext, kind: &str, to: Option<JsValue>, options: JsValue) -> JsValue {
     let mut args = [options];
     // SAFETY: `merge` copies the options' properties into a new object.
     let config = crate::dom::merge_values(cx, &mut args);
     unsafe {
+        if qjs::JS_IsException(config) {
+            return config;
+        }
         qjs::JS_SetPropertyStr(cx, config, c"type".as_ptr(), string(cx, kind));
         if let Some(to) = to {
             qjs::JS_SetPropertyStr(cx, config, c"to".as_ptr(), dup(cx, to));
@@ -1067,8 +1128,14 @@ pub(crate) fn finished(
 
 // --- Composite animations --------------------------------------------------------
 
-/// A composite of `spec` (taken) animating `values` (taken).
+/// A composite of `spec` (taken; an exception is handed on) animating
+/// `values` (taken).
 fn composite(cx: *mut JsContext, spec: JsValue, values: Vec<JsValue>) -> JsValue {
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(spec) } {
+        free_all(cx, values);
+        return spec;
+    }
     let c = classes(cx);
     let a = animations(cx);
     let key = a.next_composite.get();
@@ -1233,25 +1300,31 @@ fn number_array(cx: *mut JsContext, numbers: &[f32]) -> JsValue {
 /// driver moves through from `config.from` (0), one per frame at `fps`
 /// (60) until it ends: what the native driver runs, to draw it.
 fn sample(cx: *mut JsContext, kind: &str, config: JsValue, fps: JsValue) -> JsValue {
-    let to = get(cx, config, c"toValue");
-    let has_to = !unsafe { qjs::JS_IsUndefined(to) };
-    let spec = driver_config(cx, kind, has_to.then_some(to), config);
+    let Some([to]) = options(cx, config, [c"toValue"]) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let spec = driver_config(cx, kind, (!js::is_undefined(to)).then_some(to), config);
     free(cx, to);
-    let (mut from, mut rate) = (0f64, 60f64);
-    // SAFETY: conversions of live values.
-    unsafe {
-        let f = get(cx, config, c"from");
-        if !qjs::JS_IsUndefined(f) {
-            qjs::JS_ToFloat64(cx, &mut from, f);
-        }
-        free(cx, f);
-        if !qjs::JS_IsUndefined(fps) {
-            qjs::JS_ToFloat64(cx, &mut rate, fps);
-        }
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(spec) } {
+        return spec;
     }
     // SAFETY: a context reference for the decoder; the value takes `spec`.
     let js_cx = unsafe { Ctx::from_raw(ptr::NonNull::new_unchecked(cx)) };
     let spec = unsafe { Value::from_raw(js_cx.clone(), spec) };
+    let number = |v: JsValue, default: f64| {
+        if js::is_undefined(v) {
+            Ok(default)
+        } else {
+            js::to_number(cx, v)
+        }
+    };
+    let Ok(from) = option(cx, config, c"from").and_then(|v| number(v.raw(), 0.0)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let Ok(rate) = number(fps, 60.0) else {
+        return qjs::JS_EXCEPTION;
+    };
     match crate::protocol::driver(&js_cx, &spec) {
         Ok(driver) => {
             let step = 1.0 / rate.clamp(1.0, 1000.0);
@@ -1265,7 +1338,7 @@ fn sample(cx: *mut JsContext, kind: &str, config: JsValue, fps: JsValue) -> JsVa
                 ),
             )
         }
-        Err(_) => qjs::JS_EXCEPTION,
+        Err(e) => thrown(cx, e),
     }
 }
 
@@ -1294,10 +1367,10 @@ unsafe extern "C" fn easing_sample(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut count = 0f64;
-    // SAFETY: a conversion; a context reference for the decoder, which
-    // takes a dup.
-    unsafe { qjs::JS_ToFloat64(cx, &mut count, arg(argc, argv, 1)) };
+    let Ok(count) = js::to_number(cx, arg(argc, argv, 1)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    // SAFETY: a context reference for the decoder, which takes a dup.
     let js_cx = unsafe { Ctx::from_raw(ptr::NonNull::new_unchecked(cx)) };
     let e = unsafe { Value::from_raw(js_cx, qjs::JS_DupValue(cx, arg(argc, argv, 0))) };
     let count = if count.is_finite() {
@@ -1318,12 +1391,16 @@ fn run_driver(cx: *mut JsContext, kind: &str, value: JsValue, config: JsValue) -
         // SAFETY: throws on a live context.
         return unsafe { qjs::JS_ThrowTypeError(cx, c"not an animated value".as_ptr()) };
     };
-    let to = get(cx, config, c"toValue");
-    let has_to = !unsafe { qjs::JS_IsUndefined(to) };
-    let spec = driver_config(cx, kind, has_to.then_some(to), config);
+    let Some([to]) = options(cx, config, [c"toValue"]) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let spec = driver_config(cx, kind, (!js::is_undefined(to)).then_some(to), config);
     free(cx, to);
     // SAFETY: the spec takes the fields.
     unsafe {
+        if qjs::JS_IsException(spec) {
+            return spec;
+        }
         let atom = qjs::JS_NewAtom(cx, c"toValue".as_ptr());
         qjs::JS_DeleteProperty(cx, spec, atom, 0);
         qjs::JS_FreeAtom(cx, atom);
@@ -1370,6 +1447,12 @@ fn group(cx: *mut JsContext, kind: &str, list: JsValue, extra: Vec<(&CStr, JsVal
             };
             for i in 0..len {
                 let c = qjs::JS_GetPropertyUint32(cx, list, i);
+                if qjs::JS_IsException(c) {
+                    free_all(cx, specs);
+                    free_all(cx, values);
+                    free_all(cx, extra.into_iter().map(|(_, v)| v));
+                    return qjs::JS_EXCEPTION;
+                }
                 if let Some((spec, v)) = parts(cx, c) {
                     specs.push(spec);
                     for v in v {
@@ -1385,7 +1468,8 @@ fn group(cx: *mut JsContext, kind: &str, list: JsValue, extra: Vec<(&CStr, JsVal
         }
     }
     let children = unsafe { qjs::JS_NewArrayFrom(cx, specs.len() as c_int, specs.as_mut_ptr()) };
-    let mut fields = vec![(c"type", string(cx, kind)), (c"children", children)];
+    let mut fields = Vec::with_capacity(2 + extra.len());
+    fields.extend([(c"type", string(cx, kind)), (c"children", children)]);
     fields.extend(extra);
     composite(cx, object(cx, fields), values)
 }
@@ -1406,6 +1490,9 @@ unsafe extern "C" fn animated_parallel(
     argv: *mut JsValue,
 ) -> JsValue {
     let together = get(cx, arg(argc, argv, 1), c"stopTogether");
+    if unsafe { qjs::JS_IsException(together) } {
+        return qjs::JS_EXCEPTION;
+    }
     let together = if unsafe { qjs::JS_IsUndefined(together) } {
         qjs::JS_TRUE
     } else {
@@ -1445,9 +1532,13 @@ unsafe extern "C" fn animated_stagger(
 ) -> JsValue {
     let mut ms = 0f64;
     // SAFETY: a conversion, reads of a live array; values are freed.
-    unsafe { qjs::JS_ToFloat64(cx, &mut ms, arg(argc, argv, 0)) };
+    if unsafe { qjs::JS_ToFloat64(cx, &mut ms, arg(argc, argv, 0)) } < 0 {
+        return qjs::JS_EXCEPTION;
+    }
     let list = arg(argc, argv, 1);
-    let from = stagger_from(cx, arg(argc, argv, 2));
+    let Ok(from) = stagger_from(cx, arg(argc, argv, 2)) else {
+        return qjs::JS_EXCEPTION;
+    };
     let mut staged = Vec::new();
     unsafe {
         if qjs::JS_IsArray(list) {
@@ -1458,13 +1549,26 @@ unsafe extern "C" fn animated_stagger(
             let count = len as usize;
             for i in 0..count {
                 let a = qjs::JS_GetPropertyInt64(cx, list, i as i64);
+                if qjs::JS_IsException(a) {
+                    for s in staged {
+                        qjs::JS_FreeValue(cx, s);
+                    }
+                    return qjs::JS_EXCEPTION;
+                }
                 let steps = nsh_core::animation::stagger_delay(i, count, from) as f64;
                 let mut delay_args = [qjs::JS_NewFloat64(ms * steps)];
                 let delay = animated_delay(cx, UNDEFINED, 1, delay_args.as_mut_ptr());
                 let mut pair = [delay, a];
                 let seq_list = qjs::JS_NewArrayFrom(cx, 2, pair.as_mut_ptr());
-                staged.push(group(cx, "sequence", seq_list, Vec::new()));
+                let seq = group(cx, "sequence", seq_list, Vec::new());
                 qjs::JS_FreeValue(cx, seq_list);
+                if qjs::JS_IsException(seq) {
+                    for s in staged {
+                        qjs::JS_FreeValue(cx, s);
+                    }
+                    return qjs::JS_EXCEPTION;
+                }
+                staged.push(seq);
             }
         }
     }
@@ -1475,9 +1579,15 @@ unsafe extern "C" fn animated_stagger(
 }
 
 /// `{ from }` of a stagger: `"first"`, `"last"`, `"center"` or an index.
-fn stagger_from(cx: *mut JsContext, config: JsValue) -> nsh_core::animation::StaggerFrom {
+fn stagger_from(
+    cx: *mut JsContext,
+    config: JsValue,
+) -> Result<nsh_core::animation::StaggerFrom, ()> {
     use nsh_core::animation::StaggerFrom;
     let from = get(cx, config, c"from");
+    if unsafe { qjs::JS_IsException(from) } {
+        return Err(());
+    }
     let mut index = 0f64;
     // SAFETY: checks and a conversion of a live value.
     let r = unsafe {
@@ -1487,12 +1597,16 @@ fn stagger_from(cx: *mut JsContext, config: JsValue) -> nsh_core::animation::Sta
             match dom::string_arg(cx, from).as_deref() {
                 Some("last") => StaggerFrom::Last,
                 Some("center") => StaggerFrom::Center,
-                _ => StaggerFrom::First,
+                Some(_) => StaggerFrom::First,
+                None => {
+                    free(cx, from);
+                    return Err(());
+                }
             }
         }
     };
     free(cx, from);
-    r
+    Ok(r)
 }
 
 // --- Keyframes and motions ---------------------------------------------------------
@@ -1505,6 +1619,10 @@ fn keyframes(cx: *mut JsContext, value: JsValue, config: JsValue) -> JsValue {
         return unsafe { qjs::JS_ThrowTypeError(cx, c"not an animated value".as_ptr()) };
     };
     let spec = driver_config(cx, "keyframes", None, config);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(spec) } {
+        return spec;
+    }
     // SAFETY: the spec takes the field.
     unsafe { qjs::JS_SetPropertyStr(cx, spec, c"node".as_ptr(), int(node)) };
     composite(cx, spec, vec![dup(cx, value)])
@@ -1540,6 +1658,10 @@ unsafe extern "C" fn value_keyframes(
     argv: *mut JsValue,
 ) -> JsValue {
     let config = driver_config(cx, "keyframes", None, arg(argc, argv, 1));
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(config) } {
+        return js::rejecting(cx, config);
+    }
     // SAFETY: the config takes the field.
     unsafe {
         qjs::JS_SetPropertyStr(
@@ -1555,12 +1677,8 @@ unsafe extern "C" fn value_keyframes(
 }
 
 /// Whether field `key` of `obj` is truthy.
-fn flag(cx: *mut JsContext, obj: JsValue, key: &CStr) -> bool {
-    let v = get(cx, obj, key);
-    // SAFETY: a conversion of an owned value, freed.
-    let on = unsafe { qjs::JS_ToBool(cx, v) } == 1;
-    free(cx, v);
-    on
+fn flag(cx: *mut JsContext, obj: JsValue, key: &CStr) -> js::R<bool> {
+    Ok(js::to_bool(cx, option(cx, obj, key)?.raw()))
 }
 
 /// Motion `motion` (a name or a spec) with `options` (its timing, ...)
@@ -1659,14 +1777,24 @@ fn motion_composite(
     options: JsValue,
 ) -> JsValue {
     // Less motion, asked for by the user: it lands where it ends.
-    let reduced = crate::env::current(cx).reduce_motion
-        && !flag(cx, options, c"ignoreReduceMotion")
-        && !flag(cx, motion, c"ignoreReduceMotion");
+    let reduced = || -> js::R<bool> {
+        Ok(crate::env::current(cx).reduce_motion
+            && !flag(cx, options, c"ignoreReduceMotion")?
+            && !flag(cx, motion, c"ignoreReduceMotion")?)
+    };
+    let Ok(reduced) = reduced() else {
+        return qjs::JS_EXCEPTION;
+    };
+    let motion = motion_with(cx, motion, options);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(motion) } {
+        return motion;
+    }
     let spec = object(
         cx,
         vec![
             (c"type", string(cx, "motion")),
-            (c"motion", motion_with(cx, motion, options)),
+            (c"motion", motion),
             (
                 c"reduced",
                 if reduced { qjs::JS_TRUE } else { qjs::JS_FALSE },
@@ -1963,26 +2091,19 @@ unsafe extern "C" fn animated_loop(
         // SAFETY: throws on a live context.
         return unsafe { qjs::JS_ThrowTypeError(cx, c"loop: an animation".as_ptr()) };
     };
-    let config = arg(argc, argv, 1);
-    let iterations = get(cx, config, c"iterations");
-    let iterations = if unsafe { qjs::JS_IsUndefined(iterations) } {
-        qjs::JS_NewFloat64(-1.0)
-    } else {
-        iterations
-    };
-    let reset = get(cx, config, c"resetBeforeIteration");
-    let reset = if unsafe { qjs::JS_IsUndefined(reset) } {
-        qjs::JS_TRUE
-    } else {
-        reset
+    let keys = [c"iterations", c"resetBeforeIteration"];
+    let Some([iterations, reset]) = options(cx, arg(argc, argv, 1), keys) else {
+        free(cx, spec);
+        free_all(cx, values);
+        return qjs::JS_EXCEPTION;
     };
     let spec = object(
         cx,
         vec![
             (c"type", string(cx, "loop")),
             (c"child", spec),
-            (c"iterations", iterations),
-            (c"reset", reset),
+            (c"iterations", or(iterations, || int(-1))),
+            (c"reset", or(reset, || qjs::JS_TRUE)),
         ],
     );
     composite(cx, spec, values)
@@ -2134,22 +2255,25 @@ unsafe extern "C" fn easing_mode(
         if qjs::JS_IsArray(e) && magic == 1 {
             let n = |i| {
                 let v = qjs::JS_GetPropertyInt64(cx, e, i);
-                let mut x = 0f64;
-                qjs::JS_ToFloat64(cx, &mut x, v);
+                if qjs::JS_IsException(v) {
+                    return None;
+                }
+                let x = js::to_number(cx, v);
                 qjs::JS_FreeValue(cx, v);
-                x
+                x.ok().map(|x| qjs::JS_NewFloat64(1.0 - x))
             };
-            let mut values = [
-                qjs::JS_NewFloat64(1.0 - n(2)),
-                qjs::JS_NewFloat64(1.0 - n(3)),
-                qjs::JS_NewFloat64(1.0 - n(0)),
-                qjs::JS_NewFloat64(1.0 - n(1)),
-            ];
+            let points = || Some([n(2)?, n(3)?, n(0)?, n(1)?]);
+            let Some(mut values) = points() else {
+                return qjs::JS_EXCEPTION;
+            };
             return qjs::JS_NewArrayFrom(cx, 4, values.as_mut_ptr());
         }
         if qjs::JS_IsObject(e) && !qjs::JS_IsArray(e) {
             let mut args = [e];
             let copy = crate::dom::merge_values(cx, &mut args);
+            if qjs::JS_IsException(copy) {
+                return copy;
+            }
             qjs::JS_SetPropertyStr(cx, copy, c"mode".as_ptr(), string(cx, mode));
             return copy;
         }
@@ -2157,7 +2281,8 @@ unsafe extern "C" fn easing_mode(
             match dom::string_arg(cx, e).as_deref() {
                 Some("easeIn") => return string(cx, "easeOut"),
                 Some("easeOut") => return string(cx, "easeIn"),
-                _ => {}
+                Some(_) => {}
+                None => return qjs::JS_EXCEPTION,
             }
         }
         qjs::JS_DupValue(cx, e)
@@ -2784,6 +2909,129 @@ mod tests {
     use nsh_core::Op;
 
     use crate::Host;
+
+    /// What reading an animation's options throws reaches the app: none is
+    /// made holding the engine's exception marker.
+    #[test]
+    fn throwing_animation_options_reach_the_app() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Animated, AnimatedValue, createMotion, Easing } from "nsh";
+            const boom = (key) => ({ get [key]() { throw new Error("boom"); } });
+            const throws = (name, run) => {
+                let caught = "nothing";
+                try { run(); } catch (e) { caught = e; }
+                if (caught?.message !== "boom") throw new Error(`${name}: ${String(caught)}`);
+            };
+            const v = new AnimatedValue(0);
+            const list = Object.defineProperty([], 0, { get() { throw new Error("boom"); } });
+            const ranges = { inputRange: [0, 1], outputRange: [0, 1] };
+            for (const key of [
+                "inputRange", "outputRange", "extrapolate", "extrapolateLeft", "extrapolateRight", "easing",
+            ]) {
+                const config = { ...ranges };
+                Object.defineProperty(config, key, { get() { throw new Error("boom"); } });
+                throws(key, () => v.interpolate(config));
+            }
+            throws("snap", () => v.diffClamp(0, 1, boom("snap")));
+            throws("toValue", () => Animated.timing(v, boom("toValue")));
+            throws("sequence", () => Animated.sequence(list));
+            throws("parallel", () => Animated.parallel(list));
+            throws("stopTogether", () => Animated.parallel([], boom("stopTogether")));
+            throws("stagger", () => Animated.stagger(10, list));
+            throws("stagger from", () => Animated.stagger(10, [], boom("from")));
+            const timing = Animated.timing(v, { toValue: 1 });
+            throws("iterations", () => Animated.loop(timing, boom("iterations")));
+            throws("reset", () => Animated.loop(timing, boom("resetBeforeIteration")));
+            throws("sampleSpring", () => Animated.sampleSpring(boom("toValue")));
+            throws("sampleDecay", () => Animated.sampleDecay({ velocity: 1, get from() { throw new Error("boom"); } }));
+            const number = { valueOf() { throw new Error("boom"); } };
+            throws("value", () => new AnimatedValue(number));
+            throws("stagger from string", () => Animated.stagger(10, [], { from: { toString: number.valueOf } }));
+            throws("stagger ms", () => Animated.stagger(number, []));
+            throws("easing points", () => Easing.out([0, 0, number, 1]));
+            throws("easing count", () => Easing.sample("linear", number));
+            let refused;
+            try { Animated.sampleSpring({ toValue: "x" }); } catch (e) { refused = e; }
+            if (!(refused instanceof TypeError)) throw new Error(`refused: ${String(refused)}`);
+            const points = Easing.out([0.1, 0.2, 0.3, 0.4]).map((x) => x.toFixed(1)).join();
+            if (points !== "0.7,0.6,0.9,0.8") throw new Error(points);
+            const keys = new Proxy({}, { ownKeys() { throw new Error("boom"); } });
+            throws("copied options", () => Animated.timing(v, keys));
+            throws("copied keyframes", () => Animated.keyframes(v, keys));
+            throws("motion", () => createMotion().animation("pulse", keys));
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_node_allocations_publish_nothing() {
+        use nsh_core::animation::AnimationOp;
+        use rquickjs::qjs;
+
+        let host = Host::new().unwrap();
+        host.with_raw(|cx| {
+            let a = super::animations(cx);
+            let input =
+                super::new_value(cx, 0.0).unwrap_or_else(|_| panic!("input allocation failed"));
+            let id = a.next_node.get();
+            animation_ops(&host);
+
+            // SAFETY: `cx` and its runtime are live; a 1-byte limit forces
+            // QuickJS allocations in `new_node` to fail cleanly.
+            unsafe {
+                let rt = qjs::JS_GetRuntime(cx);
+                let check_failed = |val| {
+                    let ok = qjs::JS_IsException(val) && qjs::JS_HasException(cx);
+                    super::free(cx, qjs::JS_GetException(cx));
+                    ok
+                };
+                qjs::JS_SetMemoryLimit(rt, 1);
+
+                let derived_ok =
+                    match super::new_node(cx, false, vec![super::dup(cx, input)], Some(1)) {
+                        Ok((obj, _)) => {
+                            super::free(cx, obj);
+                            false
+                        }
+                        Err(e) => check_failed(e),
+                    };
+                let value_ok = check_failed(super::animated_value(
+                    cx,
+                    super::UNDEFINED,
+                    1,
+                    &mut super::int(0),
+                ));
+                let internal_ok = match super::new_value(cx, 0.0) {
+                    Ok(obj) => {
+                        super::free(cx, obj);
+                        false
+                    }
+                    Err(e) => check_failed(e),
+                };
+                let node_ok = check_failed(super::animated_node(
+                    cx,
+                    super::UNDEFINED,
+                    0,
+                    std::ptr::null_mut(),
+                ));
+
+                qjs::JS_SetMemoryLimit(rt, 0);
+                super::free(cx, input);
+                assert!(derived_ok && value_ok && internal_ok && node_ok);
+            }
+
+            assert_eq!(a.next_node.get(), id);
+            assert!(
+                !animation_ops(&host)
+                    .iter()
+                    .any(|op| matches!(op, AnimationOp::CreateValue { .. }))
+            );
+        });
+        drop(host);
+    }
 
     #[test]
     fn layout_callback_waits_for_the_last_configured_phase() {

@@ -220,6 +220,8 @@ esac
         .args(["test", "--coverage", "Run.test.ts"])
         .env("CARGO", cargo)
         .env("CARGO_TARGET_DIR", root.join("target"))
+        // A build trims the compiler cache in it.
+        .env("NSH_HOME", root.join("home"))
         .env("FIXTURE", root)
         .output()
         .unwrap()
@@ -330,6 +332,50 @@ fn coverage_keeps_top_level_return_in_bundled_scripts() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{flags:?}: {stderr}");
+    }
+}
+
+/// What an app and its tests print reaches the terminal without the controls
+/// it would act on (a window's title, clearing the screen, returning to the
+/// line's start); colors stay.
+#[test]
+fn test_output_carries_no_terminal_controls() {
+    let directory = Directory::new("test-controls");
+    let root = &directory.0;
+    fs::write(root.join("nsh.json"), "{}").unwrap();
+    fs::write(root.join("App.tsx"), "export {};").unwrap();
+    fs::write(
+        root.join("Check.test.ts"),
+        r#"import { test } from "nsh/test";
+console.log("log\x1b]0;title\x07-\x1b[2Jplain\r\x9bK");
+console.warn("warn\x1b]0;title\x07-\x1b[2Jplain\r\x9bK");
+console.log("\x1b[31mred\x1b[0m");
+test("na\x1b[2Jme", () => {
+  throw new Error("fail\x1b]0;title\x07-\x1b[2Jplain\r\x9bK");
+});
+"#,
+    )
+    .unwrap();
+    for args in [&["test"][..], &["-v", "test"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nsh"))
+            .current_dir(root)
+            .args(args)
+            .arg("Check.test.ts")
+            .output()
+            .unwrap();
+        let terminal = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{terminal:?}");
+        for shown in ["log-plain", "warn-plain", "fail-plain", "name"] {
+            assert!(terminal.contains(shown), "{shown}: {terminal:?}");
+        }
+        assert!(terminal.contains("\x1b[31mred\x1b[0m"), "{terminal:?}");
+        let left = terminal.replace("\x1b[31m", "").replace("\x1b[0m", "");
+        assert!(
+            !left
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t')),
+            "{left:?}"
+        );
     }
 }
 
@@ -488,4 +534,66 @@ fn a_checkout_build_through_a_linked_target_builds_its_runtimes() {
     let target = root.join("crates/gpui/target");
     let output = run_gpui(&root.join("target/debug/nsh"), &root, &cargo, &target);
     assert_built(&output, &target);
+}
+
+/// `cargo install nsh-cli` puts the command alone in Cargo's `bin`: what it
+/// cannot run says to install a release (nsh#7757).
+#[test]
+fn a_cli_without_runtimes_says_to_install_a_release() {
+    let directory = Directory(
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("alone-{}", std::process::id())),
+    );
+    let bin = directory.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        directory.0.join("App.tsx"),
+        "import { mount, View } from \"nsh\";\nmount(() => <View />);\n",
+    )
+    .unwrap();
+    fs::write(
+        directory.0.join("nsh.json"),
+        r#"{ "id": "dev.nsh.alone", "name": "Alone", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let nsh = bin.join("nsh");
+    fs::hard_link(env!("CARGO_BIN_EXE_nsh"), &nsh).unwrap();
+    // An Android SDK as far as the package looks at it before the runtime.
+    let sdk = directory.0.join("sdk");
+    fs::create_dir_all(sdk.join("build-tools/35.0.1")).unwrap();
+    for target in ["web", "android"] {
+        let output = Command::new(&nsh)
+            .args(["package", "App.tsx", "--target", target])
+            .current_dir(&directory.0)
+            .env("ANDROID_HOME", &sdk)
+            .env_remove("NSH_RUNTIME")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{target}: {stderr}");
+        assert!(
+            stderr.ends_with(
+                "error nsh has no runtimes: `cargo install nsh-cli` builds the command only\n\
+                 \n\
+                 Install a release instead:\n\
+                 \n\
+                 \x20 cargo uninstall nsh-cli\n\
+                 \x20 curl -fsSL https://nsh.dev/install.sh | sh\n\
+                 \n\
+                 Other ways to install: https://nsh.dev/docs/installation\n"
+            ),
+            "{target}: {stderr}"
+        );
+        assert!(!stderr.contains("warn"), "{target}: {stderr}");
+    }
+    // A release has runtimes, but not every desktop's.
+    fs::create_dir(directory.0.join("runtime")).unwrap();
+    let output = Command::new(&nsh)
+        .args(["package", "App.tsx", "--target", "windows"])
+        .current_dir(&directory.0)
+        .env_remove("NSH_RUNTIME")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(!stderr.contains("cargo install"), "{stderr}");
 }
