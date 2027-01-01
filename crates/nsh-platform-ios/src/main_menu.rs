@@ -482,6 +482,8 @@ fn input(key: Key) -> Option<Retained<NSString>> {
             // `UIKeyInputF1` and on, by value.
             Key::F(n @ 1..=12) => text(&format!("UIKeyInputF{n}")),
             Key::F(_) | Key::Insert | Key::PrintScreen => None,
+            // FORK PATCH: #9
+            Key::Pause | Key::ScrollLock => None,
         }
     }
 }
