@@ -16,7 +16,7 @@ Check this list against the branch: `git log --no-merges HEAD ^v0.12.0 ^e8f397de
 | 6 | `nsh-platform-linux` (X11) | `WindowLevel::Floating` / `AboveDock` / `ScreenSaver` were ignored for normal GTK 4 windows (always-on-top was a no-op). | ShareX-Canary always-on-top | dropped on `v0.12.0` | Upstream added X11 `_NET_WM_STATE` hints for `level` in `v0.12.0` (`x11.rs`, 704a97893, https://github.com/longbridge/nsh/pull/7502). |
 | 7 | `nsh-platform-linux` (Hyprland) | Tray menu clicks carry no XDG activation token, so GTK could show a window without focusing it or switching workspaces. | ShareX-Canary tray menu focus | f1e311584, bf66baf48, style f327c6e59 | not proposed: Hyprland-specific IPC, like #3 |
 | 8 | `nsh-platform-linux` | Menu stylesheet painted the theme background on every root, making transparent windows opaque. | ShareX-Canary transparent window | dropped on `v0.11.1` | Fixed upstream in `v0.11.1` (#7524), present in `v0.12.0`: `window.nsh-transparent {root_class} { background: none; }` with test `a_transparent_window_has_no_ground`. |
-| 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 64dcb2ba1 | not proposed yet |
+| 9 | `nsh-core`, all platform crates | `desktop::Key` had no Pause or Scroll Lock, so hotkeys on those keys could not be parsed or registered. | ShareX-Canary#2108 | 64dcb2ba1, ba3d72982 | not proposed yet |
 | 10 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | Global shortcut registration returned only `Answer<bool>`, hiding why registration failed. | ShareX-Canary#2108, #2106 | a89516559, style 02da100ee | not proposed yet |
 | 11 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | `TrayClickEvent` did not say which click it was, and only primary clicks were reported, so an app's middle and double click actions could not run. | ShareX-Canary#2103 | 66237f119, d3aed83b0, style f327c6e59 | not proposed yet |
 | 12 | `nsh-core`, `nsh-engine`, `nsh-testing`, `nsh-platform-linux`, `nsh-platform-windows`, `nsh-platform-macos` | An app could not tell whether the desktop has a tray, so on one without it a hidden app had no icon and no window. | ShareX-Canary tray status | 07615b51c, 59bf2d2e1 | not proposed: a feature, proposing it needs Mike's yes |
@@ -146,6 +146,7 @@ from `Shortcut::keystroke()`. Wires Windows (`VK_PAUSE` `0x13`, `VK_SCROLL`
 `0x91`, and `VK_CANCEL` `0x03` when `ctrl` is held with `Key::Pause`), Linux
 (`Pause`, `Scroll_Lock`), macOS (`NSPauseFunctionKey` `0xF730` / F15 key code
 113, `NSScrollLockFunctionKey` `0xF72F` / F14 key code 107), and GPUI chrome.
+The iPad main menu (new in `v0.12.0`) shows no shortcut for either.
 Tests: `desktop::tests::shortcuts_parse`, Linux
 `global_shortcut::tests::pause_and_scroll_lock_have_triggers_the_portal_binds`,
 Windows `global_shortcut::tests::pause_and_scroll_lock_map_to_virtual_keys`.
@@ -250,6 +251,10 @@ Two more things to know:
 
 Windows (`cargo xwin check --target x86_64-pc-windows-msvc --all-targets`), macOS 26.7
 (`cargo check --all-targets` on x86_64) and the GPUI workspace compile. None of them was run.
+iOS and Android compile from Linux without the default features, whose `ring` needs each platform's
+C toolchain: `cargo check -p nsh-platform-ios --no-default-features --all-targets --target
+aarch64-apple-ios-sim`, and `nsh-platform-android` with `aarch64-linux-android`. Repeat both on an
+upgrade: the workspace build does not see a new `match` over `Key` there. Web was not compiled.
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
