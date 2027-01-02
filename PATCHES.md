@@ -19,7 +19,9 @@ Check this list against the branch: `git log --no-merges v0.11.0..HEAD`.
 | 11 | `nsh-core`, `nsh-platform-windows`, `nsh-platform-linux` | `TrayClickEvent` did not say which click it was, and only primary clicks were reported, so an app's middle and double click actions could not run. | ShareX-Canary#2103 | 2288b6640 | not proposed yet |
 | 12 | `nsh-core`, `nsh-engine`, `nsh-testing`, `nsh-platform-linux`, `nsh-platform-windows`, `nsh-platform-macos` | An app could not tell whether the desktop has a tray, so on one without it a hidden app had no icon and no window. | ShareX-Canary tray status | 1ed50fb2b, 2e2b38083 | not proposed: a feature, proposing it needs Mike's yes |
 
-Version suffix: `0.11.0+sharex.4`.
+| 16 | `nsh-platform-linux` | Tray menu entries were numbered by position, so a changed menu reused numbers: Plasma showed entries twice and one as a heading, and a late click could run another entry. Numbers 13-15 are taken on the `v0.12.0` line. | ShareX-Canary tray menu on Plasma | 66fa4e3fe | not proposed yet |
+
+Version suffix: `0.11.0+sharex.5`.
 
 ## Details
 
@@ -215,6 +217,18 @@ Tests: `tray::tests::a_missing_watcher_counts_only_once_it_has_lasted`,
 `nsh-testing/tests/tray_status.rs`. Windows and macOS edits are not compiled on Linux.
 Watch on upgrade: `element/ambient.rs`, `element/desktop.rs`, `nsh-engine` messages,
 platform `surface.rs`, Linux `tray.rs` (`FORK PATCH: #12`).
+
+### 16. Tray menu numbers
+
+Cause: `tray.rs` numbered entry `n` as `entries[n - 1]`. Plasma's importer keeps one
+action per number across the whole menu and sets "separator" only when it creates it,
+so a reused number showed a second copy or turned a label into a heading.
+Now: a changed menu (`same_layout` false) gets numbers never used before; one with
+only new actions keeps them. The root stays 0. Layout, property and click lookups
+go by number, so an old one finds nothing.
+Tests: `tray::tests::a_changed_menu_never_repeats_a_number`,
+`the_same_layout_keeps_its_numbers`, `an_old_number_finds_nothing`.
+Watch on upgrade: `tray.rs` numbering (`identify`, `find`, `layout`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
