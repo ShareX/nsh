@@ -136,8 +136,10 @@ const XML: &str = r#"<node>
 
 /// A menu entry as dbusmenu numbers it (the root is 0).
 struct Entry {
-    /// The parent's number.
-    parent: i32,
+    /// Its number, set by [`identify`].
+    id: i32,
+    /// Where its parent is in the menu: its index plus one (0: the root).
+    parent: usize,
     /// Its properties.
     props: glib::Variant,
     /// The action's id (0: none) and role, for a chosen item.
@@ -185,7 +187,7 @@ struct Shown {
     /// The loaded icon before painting, per side, if it is a template: it
     /// is painted again when the system's scheme changes.
     templates: Vec<(u32, Vec<u8>)>,
-    /// The menu, numbered: entry `n` is `entries[n - 1]`.
+    /// The menu's entries, depth first, each with its number ([`identify`]).
     entries: Vec<Entry>,
     revision: u32,
     /// Bumped by each `SetTray`: a late icon load of an earlier tray is
@@ -196,6 +198,8 @@ struct Shown {
 thread_local! {
     static TRAY: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The last number given to a menu entry.
+    static LAST_ID: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
 // --- Whether there is a tray (FORK PATCH: #12) -------------------------------------------
@@ -360,7 +364,9 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         shown.menu_open = tray.menu_open;
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
-        let previous = std::mem::replace(&mut shown.entries, entries.take().unwrap_or_default());
+        let mut next = entries.take().unwrap_or_default();
+        identify(&shown.entries, &mut next);
+        let previous = std::mem::replace(&mut shown.entries, next);
         let revision = (!same_layout(&previous, &shown.entries)).then(|| {
             shown.revision += 1;
             shown.revision
@@ -406,15 +412,10 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
                 return;
             }
         };
-        let Some(shown) = publish(
-            &bus,
-            surface,
-            tray,
-            entries.take().unwrap_or_default(),
-            generation,
-            &app_id,
-            &app_name,
-        ) else {
+        let mut first = entries.take().unwrap_or_default();
+        identify(&[], &mut first);
+        let Some(shown) = publish(&bus, surface, tray, first, generation, &app_id, &app_name)
+        else {
             return;
         };
         TRAY.with(|t| *t.borrow_mut() = Some(shown));
@@ -808,9 +809,9 @@ fn same_layout(before: &[Entry], after: &[Entry]) -> bool {
             .all(|(a, b)| a.parent == b.parent && a.props == b.props)
 }
 
-/// Numbers `items` for dbusmenu, depth first.
+/// Lays `items` out for dbusmenu, depth first, not numbered yet ([`identify`]).
 fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
-    fn walk(items: &[MenuItem], parent: i32, out: &mut Vec<Entry>) {
+    fn walk(items: &[MenuItem], parent: usize, out: &mut Vec<Entry>) {
         for item in items {
             let dict = glib::VariantDict::new(None);
             let mut action = None;
@@ -844,13 +845,14 @@ fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
                 }
             }
             out.push(Entry {
+                id: 0,
                 parent,
                 props: dict.end(),
                 action,
             });
-            let number = out.len() as i32;
+            let position = out.len();
             if let Some(children) = children {
-                walk(children, number, out);
+                walk(children, position, out);
             }
         }
     }
@@ -877,26 +879,50 @@ fn role_label(role: MenuRole) -> &'static str {
     }
 }
 
+/// Numbers `next`, the menu that follows `previous`. A panel knows an entry
+/// by its number alone and keeps what it made for it (Plasma: whether it is a
+/// separator, and one action wherever the number turns up), so a changed menu
+/// gets numbers never used before, which also keeps a late click or question
+/// off another entry. A menu with the same layout keeps its numbers.
+fn identify(previous: &[Entry], next: &mut [Entry]) {
+    if same_layout(previous, next) {
+        for (entry, old) in next.iter_mut().zip(previous) {
+            entry.id = old.id;
+        }
+        return;
+    }
+    LAST_ID.with(|last| {
+        for entry in next {
+            last.set(last.get() + 1);
+            entry.id = last.get();
+        }
+    });
+}
+
+/// The entry numbered `id`, if the menu shown now has one.
+fn find(entries: &[Entry], id: i32) -> Option<&Entry> {
+    entries.iter().find(|e| e.id == id)
+}
+
 /// Entry `id`'s layout, `depth` levels of children deep (-1: all).
 fn layout(entries: &[Entry], id: i32, depth: i32) -> glib::Variant {
-    let props = match id {
-        0 => {
+    let (props, position) = match entries.iter().position(|e| e.id == id) {
+        Some(index) => (entries[index].props.clone(), Some(index + 1)),
+        None => {
             let dict = glib::VariantDict::new(None);
-            dict.insert("children-display", "submenu");
-            dict.end()
+            if id == 0 {
+                dict.insert("children-display", "submenu");
+            }
+            (dict.end(), (id == 0).then_some(0))
         }
-        _ => entries
-            .get(id as usize - 1)
-            .map_or_else(|| glib::VariantDict::new(None).end(), |e| e.props.clone()),
     };
     let children: Vec<glib::Variant> = if depth == 0 {
         Vec::new()
     } else {
         entries
             .iter()
-            .enumerate()
-            .filter(|(_, e)| e.parent == id)
-            .map(|(i, _)| layout(entries, i as i32 + 1, depth - 1).to_variant())
+            .filter(|e| Some(e.parent) == position)
+            .map(|e| layout(entries, e.id, depth - 1).to_variant())
             .collect()
     };
     glib::Variant::tuple_from_iter([
@@ -1004,7 +1030,7 @@ fn menu_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
                 let t = t.borrow();
                 let entries = t.as_ref().map_or(&[][..], |s| &s.entries[..]);
                 let found = ids.into_iter().filter_map(|id| {
-                    let e = entries.get(usize::try_from(id).ok()?.checked_sub(1)?)?;
+                    let e = find(entries, id)?;
                     Some(glib::Variant::tuple_from_iter([
                         id.to_variant(),
                         e.props.clone(),
@@ -1020,10 +1046,7 @@ fn menu_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             let (id, name) = params.get::<(i32, String)>()?;
             let value = TRAY.with(|t| {
                 let t = t.borrow();
-                let e = t
-                    .as_ref()?
-                    .entries
-                    .get(usize::try_from(id).ok()?.checked_sub(1)?)?;
+                let e = find(&t.as_ref()?.entries, id)?;
                 glib::VariantDict::new(Some(&e.props)).lookup_value(&name, None)
             });
             Some((value.unwrap_or_else(|| "".to_variant()),).to_variant())
@@ -1058,7 +1081,7 @@ fn clicked(id: i32) {
     let found = TRAY.with(|t| {
         let t = t.borrow();
         let s = t.as_ref()?;
-        let entry = s.entries.get(usize::try_from(id).ok()?.checked_sub(1)?)?;
+        let entry = find(&s.entries, id)?;
         Some((s.surface.clone(), entry.action?))
     });
     let Some((surface, (action, role))) = found else {
@@ -1222,6 +1245,51 @@ mod tests {
         assert!(!same_layout(&original, &[]));
     }
 
+    /// `items` numbered as the menu that follows `previous`.
+    fn following(previous: &[Entry], items: &[MenuItem]) -> Vec<Entry> {
+        let mut entries = number(&items.to_vec().into());
+        identify(previous, &mut entries);
+        entries
+    }
+
+    fn ids(entries: &[Entry]) -> Vec<i32> {
+        entries.iter().map(|e| e.id).collect()
+    }
+
+    #[test]
+    fn a_changed_menu_never_repeats_a_number() {
+        let first = following(&[], &[action(1, "Open"), MenuItem::Separator]);
+        let second = following(&first, &[MenuItem::Separator, action(1, "Open")]);
+        let third = following(&second, &[action(1, "Open"), MenuItem::Separator]);
+        let mut all = [ids(&first), ids(&second), ids(&third)].concat();
+        assert!(all.iter().all(|id| *id > 0));
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 6);
+    }
+
+    #[test]
+    fn the_same_layout_keeps_its_numbers() {
+        let first = following(&[], &[action(1, "Open"), action(2, "Close")]);
+        let rebound = following(&first, &[action(3, "Open"), action(4, "Close")]);
+        assert_eq!(ids(&rebound), ids(&first));
+        let found = find(&rebound, first[1].id).unwrap();
+        assert_eq!(found.action.map(|a| a.0), Some(4));
+    }
+
+    #[test]
+    fn an_old_number_finds_nothing() {
+        let first = following(&[], &[action(1, "Open")]);
+        let second = following(&first, &[action(2, "Close")]);
+        let old = first[0].id;
+        assert!(find(&second, old).is_none());
+        assert!(find(&second, 0).is_none());
+        let stale = layout(&second, old, -1);
+        assert_eq!(stale.child_value(1).n_children(), 0);
+        assert_eq!(stale.child_value(2).n_children(), 0);
+        assert_eq!(layout(&second, 0, -1).child_value(2).n_children(), 1);
+    }
+
     #[test]
     fn group_properties_obeys_dbusmenu_signature() {
         let args = (Vec::<i32>::new(), Vec::<String>::new()).to_variant();
@@ -1299,7 +1367,8 @@ mod tests {
             },
         ]
         .into();
-        let entries = number(&items);
+        let mut entries = number(&items);
+        identify(&[], &mut entries);
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[3].parent, 3);
         assert_eq!(entries[3].action.map(|a| a.0), Some(8));
@@ -1311,6 +1380,13 @@ mod tests {
             .lookup_value("label", None)
             .unwrap();
         assert_eq!(label.get::<String>().unwrap(), "Open__File");
+        // The submenu's number gives its own entries.
+        assert_eq!(
+            layout(&entries, entries[2].id, -1)
+                .child_value(2)
+                .n_children(),
+            1
+        );
         // One level only.
         let shallow = layout(&entries, 0, 1);
         let sub = shallow.child_value(2).child_value(2).as_variant().unwrap();
