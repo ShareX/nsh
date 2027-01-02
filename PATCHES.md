@@ -23,8 +23,9 @@ Check this list against the branch: `git log --no-merges HEAD ^v0.12.0 ^e8f397de
 | 13 | `nsh-platform-linux` (test only) | `v0.12.0` changed `ViewProps::tab_after` to `Option<TabAfter>` and left a `key_focus.rs` test passing a node id, so the crate's unit tests did not compile. | none (found replaying onto `v0.12.0`) | d4e4cbbc1 | Fixed on upstream `main` after `v0.12.0` (048652ea4, https://github.com/longbridge/nsh/pull/9122). Drop on the next upgrade. |
 | 14 | `nsh-base` (test only) | `code_given_another_language_takes_its_colors` read the old language's colors before the new ones had come, so it failed in an unoptimized build. | none (found replaying onto `v0.12.0`) | 71a3891ad | Fixed on upstream `main` after `v0.12.0` (6f26485d9, https://github.com/longbridge/nsh/pull/9099). Drop on the next upgrade. |
 | 15 | `nsh-engine` (test only) | `a_calendars_range_waits_for_its_matcher` opened on the month of the day it ran on, so it failed from January 1, 2027. | none (found replaying onto `v0.12.0`) | 7fb9b4563 | Fixed on upstream `main` after `v0.12.0` (73a3a4435, https://github.com/longbridge/nsh/pull/9534). Drop on the next upgrade. |
+| 16 | `nsh-platform-linux` | Tray menu entries were numbered by position, so a changed menu reused numbers: Plasma showed entries twice and one as a heading, and a late click could run another entry. | ShareX-Canary tray menu on Plasma | 58860ad25 (on the pinned `v0.11.0` line: 66fa4e3fe) | not proposed yet |
 
-Version suffix: `0.12.0+sharex.1`.
+Version suffix: `0.12.0+sharex.2`.
 
 ## Details
 
@@ -255,6 +256,18 @@ iOS and Android compile from Linux without the default features, whose `ring` ne
 C toolchain: `cargo check -p nsh-platform-ios --no-default-features --all-targets --target
 aarch64-apple-ios-sim`, and `nsh-platform-android` with `aarch64-linux-android`. Repeat both on an
 upgrade: the workspace build does not see a new `match` over `Key` there. Web was not compiled.
+
+### 16. Tray menu numbers
+
+Cause: `tray.rs` numbered entry `n` as `entries[n - 1]`. Plasma's importer keeps one
+action per number across the whole menu and sets "separator" only when it creates it,
+so a reused number showed a second copy or turned a label into a heading.
+Now: a changed menu (`same_layout` false, a new language included) gets numbers never
+used before; one with only new actions keeps them. The root stays 0. Layout, property
+and click lookups go by number, so an old one finds nothing.
+Tests: `tray::tests::a_changed_menu_never_repeats_a_number`,
+`the_same_layout_keeps_its_numbers`, `an_old_number_finds_nothing`.
+Watch on upgrade: `tray.rs` numbering (`identify`, `find`, `layout`).
 
 Drop a patch when an upstream release has it. Drop the fork when none is left.
 
